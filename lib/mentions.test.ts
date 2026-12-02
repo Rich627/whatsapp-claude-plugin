@@ -465,6 +465,75 @@ describe("mentionContent", () => {
     );
     expect(none.nonJidMentions).toBeFalsy();
   });
+
+  // J-484: the schema says to write "@<value>" with the exact value passed,
+  // so mentions ["<num>@lid"] arrives in the text as "@<num>@lid".
+  describe("a full JID written into the text", () => {
+    const pairs = normalizeMentionJids([LID], lidMap, jidNormalizedUser);
+
+    test("member: the domain is dropped and the tag still attaches", () => {
+      expect(
+        mentionContent(
+          `oi @${LID}, tudo certo?`,
+          mentionsInChat(pairs, group, jidNormalizedUser),
+        ),
+      ).toEqual({ text: "oi @184710990000999, tudo certo?", mentions: [LID] });
+    });
+
+    test("non-member: the id stays as typed, without the domain", () => {
+      expect(
+        mentionContent(
+          `oi @${LID}`,
+          mentionsInChat(pairs, [], jidNormalizedUser),
+        ),
+      ).toEqual({ text: "oi @184710990000999", mentions: [LID] });
+    });
+
+    test("member list unavailable: same as typed, without the domain", () => {
+      expect(mentionContent(`oi @${LID}`, pairs)).toEqual({
+        text: "oi @184710990000999",
+        mentions: [LID],
+      });
+    });
+
+    test("a phone JID, and the bare id still match the same pair", () => {
+      const phone = normalizeMentionJids([PN], {}, jidNormalizedUser);
+      expect(mentionContent(`@${PN} e @61400000001`, phone)).toEqual({
+        text: "@61400000001 e @61400000001",
+        mentions: [PN],
+      });
+    });
+
+    // Baileys gives a phone-addressed group's participant its LID in `lid`.
+    test("phone-addressed group: a LID JID tags the member by phone id", () => {
+      const pnGroup = [{ id: PN, lid: LID }];
+      expect(
+        mentionContent(
+          `@${LID} oi`,
+          mentionsInChat(pairs, pnGroup, jidNormalizedUser),
+        ),
+      ).toEqual({ text: "@61400000001 oi", mentions: [PN] });
+    });
+
+    // reply() runs mentionContent once per chunk.
+    test("chunked reply: only the chunk with the tag carries it, domain dropped", () => {
+      const inChat = mentionsInChat(pairs, group, jidNormalizedUser);
+      expect(mentionContent("first part", inChat)).toEqual({
+        text: "first part",
+      });
+      expect(mentionContent(`second @${LID} part`, inChat)).toEqual({
+        text: "second @184710990000999 part",
+        mentions: [LID],
+      });
+    });
+
+    test("only a JID domain is consumed, not any @word after the id", () => {
+      expect(mentionContent(`@184710990000999@lidx`, pairs)).toEqual({
+        text: "@184710990000999@lidx",
+        mentions: [LID],
+      });
+    });
+  });
 });
 
 describe("mentionsForChunk", () => {

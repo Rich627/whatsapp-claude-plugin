@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.33.2",
+      notes: [
+        "Tagging someone by full id (ending in @lid) no longer leaves a stray @lid in the text.",
+      ],
+    },
+    {
       version: "0.33.1",
       notes: [
         "Watchdog sign-in alerts now separate the Terminal command from Claude Code's /login step.",
