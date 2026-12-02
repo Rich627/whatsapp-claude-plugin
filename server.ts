@@ -5660,6 +5660,10 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 // ─── Baileys connection with retry ─────────────────────────────────────
 
 let reconnectAttempt = 0;
+// The connected notice goes to the session once per process. WhatsApp
+// closes the socket (428) every hour or two and the reconnect is silent
+// otherwise; announcing each one read as an outage. diag.log keeps them all.
+let announcedConnected = false;
 
 // Epoch ms of the moment the CURRENT socket reached 'open'. 0 until the first
 // connect. This is the only honest dividing line between "this was waiting for
@@ -6213,7 +6217,8 @@ async function connectWhatsApp(): Promise<void> {
       // Unconditionally logged first, same as the pairing code above: nothing
       // is lost by staying quiet under WHATSAPP_QUIET=1.
       logDiag(`${LOG_PREFIX}: ${connectedMsg}\n`);
-      if (AUTO_NOTIFY) {
+      if (AUTO_NOTIFY && !announcedConnected) {
+        announcedConnected = true;
         notifySystem(connectedMsg, "connected");
       }
 
