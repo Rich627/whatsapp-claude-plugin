@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.33.2",
+      notes: [
+        "Linked device: the connected notice reaches the session once per process; routine reconnects only go to the log.",
+      ],
+    },
+    {
       version: "0.33.1",
       notes: [
         "Watchdog sign-in alerts now separate the Terminal command from Claude Code's /login step.",
