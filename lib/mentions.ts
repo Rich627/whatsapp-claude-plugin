@@ -152,6 +152,12 @@ const NAME_END = "(?!\\w)";
 const inputRe = (input: string, flags: string) =>
   new RegExp(`@${escapeRegExp(input)}${NAME_END}`, flags);
 
+// The `reply` schema tells the caller to write "@<value>" with the exact
+// value passed in `mentions`, so a full JID there arrives in the text as
+// "@<num>@lid". The domain is consumed with the id, or it is left behind as
+// a literal "@lid" next to the tag.
+const JID_DOMAIN = "(?:@(?:lid|s\\.whatsapp\\.net|c\\.us))?";
+
 // One pattern for every requested mention, longest input first, so "Sam"
 // cannot claim the start of "@Sam Smith". Shared by the visible rewrite and
 // by who gets notified, so the two can never disagree about who was named.
@@ -159,7 +165,7 @@ function pairMatcher(pairs: MentionPair[]) {
   const byLength = [...pairs].sort((a, b) => b.input.length - a.input.length);
   return {
     re: new RegExp(
-      `@(${byLength.map((m) => escapeRegExp(m.input)).join("|")})${NAME_END}`,
+      `@(${byLength.map((m) => escapeRegExp(m.input)).join("|")})${JID_DOMAIN}${NAME_END}`,
       "gi",
     ),
     pairOf: (input: string) =>
@@ -210,12 +216,13 @@ export function mentionContent(
   let mentions = mentionsForChunk(text, pairs);
   // Matched against ALL pairs, rewritten only for members: a longer name
   // whose owner is not in the chat must still win its own text, or a
-  // member's shorter name would be written into it.
-  if (pairs.some((m) => m.inChat)) {
+  // member's shorter name would be written into it. Anyone else keeps the
+  // id exactly as typed, minus a JID domain (see JID_DOMAIN).
+  if (pairs.length) {
     const { re, pairOf } = pairMatcher(pairs);
-    text = text.replace(re, (hit, input: string) => {
+    text = text.replace(re, (_hit, input: string) => {
       const m = pairOf(input);
-      return m?.inChat ? `@${m.jid.split("@")[0]}` : hit;
+      return m?.inChat ? `@${m.jid.split("@")[0]}` : `@${input}`;
     });
   }
   const allRe = inputRe("all", "gi");
