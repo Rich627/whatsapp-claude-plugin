@@ -1165,6 +1165,9 @@ async function promoteAndConnect(): Promise<void> {
     logDiag(
       `${LOG_PREFIX}: promotion to primary failed: ${err}${ipcNote}; retrying in ${next / 1000}s\n`,
     );
+    // The next 'open' must announce, or the session keeps believing the
+    // channel is down after this notice.
+    announcedConnected = false;
     if (AUTO_NOTIFY) {
       notifySystem(
         `WhatsApp promotion failed: ${err instanceof Error ? err.message : String(err)}${ipcNote}. Retrying in ${next / 1000}s.`,
@@ -5660,6 +5663,12 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 // ─── Baileys connection with retry ─────────────────────────────────────
 
 let reconnectAttempt = 0;
+// The connected notice goes to the session once per process. WhatsApp
+// closes the socket (428) every hour or two and the reconnect is silent
+// otherwise; announcing each one read as an outage. diag.log keeps them all.
+// A failure notice (reconnect-failed, promote-failed) resets it, so the
+// recovery that follows is announced once.
+let announcedConnected = false;
 
 // Epoch ms of the moment the CURRENT socket reached 'open'. 0 until the first
 // connect. This is the only honest dividing line between "this was waiting for
@@ -5717,6 +5726,7 @@ function scheduleReconnect(delay: number): void {
       // First failure of a streak only: the backoff caps at 30s, so notifying
       // every time would be a notification every half minute for as long as
       // the fault lasts. reconnectThrows is cleared on the next 'open'.
+      announcedConnected = false;
       if (AUTO_NOTIFY && reconnectThrows === 1) {
         notifySystem(
           `WhatsApp could not reconnect: ${err instanceof Error ? err.message : String(err)}. Retrying every ${next / 1000}s.`,
@@ -6213,7 +6223,8 @@ async function connectWhatsApp(): Promise<void> {
       // Unconditionally logged first, same as the pairing code above: nothing
       // is lost by staying quiet under WHATSAPP_QUIET=1.
       logDiag(`${LOG_PREFIX}: ${connectedMsg}\n`);
-      if (AUTO_NOTIFY) {
+      if (AUTO_NOTIFY && !announcedConnected) {
+        announcedConnected = true;
         notifySystem(connectedMsg, "connected");
       }
 

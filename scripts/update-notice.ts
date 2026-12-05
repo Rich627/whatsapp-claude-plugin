@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.33.3",
+      notes: [
+        "Linked device: the connected notice reaches the session once per process; routine reconnects only go to the log.",
+      ],
+    },
+    {
       version: "0.33.2",
       notes: [
         "Tagging someone by full id (ending in @lid) no longer leaves a stray @lid in the text.",
