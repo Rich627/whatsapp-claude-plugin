@@ -60,6 +60,7 @@ if (!isStaticMode()) {
       version: "0.33.4",
       notes: [
         "Linked device: fixes a 405 login loop after restart when the client version lookup failed.",
+        "Watchdog: a frozen agent screen no longer counts as busy. Re-copy scripts/watchdog.sh to get it.",
       ],
     },
     {

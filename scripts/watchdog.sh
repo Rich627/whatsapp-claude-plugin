@@ -52,6 +52,7 @@ COOLDOWN_FILE="$STATE_DIR/.watchdog-cooldown"
 AUTH_ALERT_FILE="$STATE_DIR/.watchdog-auth-alert"
 NOTIFY_HOOK="$STATE_DIR/notify-hook.sh"
 STUCK_STREAK_FILE="$STATE_DIR/.watchdog-stuck-streak"
+PANE_FREEZE_FILE="$STATE_DIR/.watchdog-pane-freeze"
 RESTART_COOLDOWN_FILE="$STATE_DIR/.watchdog-restart-cooldown"
 NET_FAIL_FILE="$STATE_DIR/.watchdog-net-fail-streak"
 NET_ALERT_FILE="$STATE_DIR/.watchdog-net-alert"
@@ -96,6 +97,10 @@ STUCK_STREAK_LIMIT=3          # after this many consecutive stuck-and-nudged che
 # a nudge only re-asks the agent to call its tools, which
 # can't fix a dead WhatsApp connection the agent itself
 # can't reconnect (see docs/governance/A-diagnosis.md #2)
+# A working agent redraws its spinner's elapsed time every second, so a pane
+# that looks busy but has not changed by a single character for this long is a
+# frozen terminal, not work in progress.
+PANE_FROZEN_SECS=600
 RESTART_COOLDOWN_SECS=1800               # don't hard-restart more than once per 30 min
 NET_PROBE_URL="https://web.whatsapp.com" # cheap outbound reachability target
 NET_FAIL_LIMIT=3                         # consecutive failed probes before alerting
@@ -410,11 +415,43 @@ fi
 # ── Liveness check: if tmux pane shows Claude actively working, skip nudging ──
 if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
 	pane=$(tmux capture-pane -t "$TMUX_SESSION" -p 2>/dev/null | tail -20)
+	pane_frozen_for=0
 	# NOTE: no bare "tokens" here — the idle prompt's "/clear to save NNNk tokens"
 	# hint matches it and blinds the watchdog (seen 2026-07-18: 11h of silence).
 	if echo "$pane" | grep -qE "(Sautéing|Embellishing|Crunching|Boogieing|Thinking|Noodling|thinking with|esc to interrupt|\(ctrl\+)"; then
-		echo "0" >"$STUCK_STREAK_FILE"
-		exit 0
+		# "Looks busy" is only believed while the pane keeps changing. A frozen
+		# terminal keeps its spinner and "esc to interrupt" on screen forever,
+		# and trusting that text alone left the agent dead for 5h on 2026-12-05
+		# with messages and pending files piling up behind it. So remember the
+		# pane's checksum and when it was first seen; once the same picture has
+		# stood for PANE_FROZEN_SECS, fall through to the stuck checks instead
+		# of exiting. Nothing restarts on a frozen pane alone: an idle screen
+		# that happens to match (a leftover "(ctrl+o to expand)") is also
+		# static, and with no backlog the checks below find nothing to do.
+		pane_sum=$(printf '%s' "$pane" | cksum | tr -d ' ')
+		prev_sum=""
+		prev_since=$now
+		if [ -f "$PANE_FREEZE_FILE" ]; then
+			read -r prev_sum prev_since <"$PANE_FREEZE_FILE" 2>/dev/null || true
+			case "$prev_since" in
+			'' | *[!0-9]*)
+				prev_sum=""
+				prev_since=$now
+				;;
+			esac
+		fi
+		if [ "$pane_sum" != "$prev_sum" ]; then
+			echo "$pane_sum $now" >"$PANE_FREEZE_FILE"
+			echo "0" >"$STUCK_STREAK_FILE"
+			exit 0
+		fi
+		pane_frozen_for=$((now - prev_since))
+		if [ "$pane_frozen_for" -lt "$PANE_FROZEN_SECS" ]; then
+			echo "0" >"$STUCK_STREAK_FILE"
+			exit 0
+		fi
+	else
+		rm -f "$PANE_FREEZE_FILE"
 	fi
 fi
 
@@ -481,6 +518,16 @@ if ! tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
 	echo "0" >"$STUCK_STREAK_FILE"
 	echo "$now" >"$COOLDOWN_FILE"
 	exit 0
+fi
+
+# A frozen terminal cannot take a nudge: Escape and typed text go nowhere. Go
+# straight to the restart instead of spending three nudge cycles finding out.
+if [ "${pane_frozen_for:-0}" -ge "$PANE_FROZEN_SECS" ]; then
+	rm -f "$PANE_FREEZE_FILE"
+	if hard_restart "$reason; pane frozen for ${pane_frozen_for}s"; then
+		exit 0
+	fi
+	# restart cooldown was active — fall through and nudge as a fallback
 fi
 
 # Session is alive but stuck again — bump the streak. Past STUCK_STREAK_LIMIT
