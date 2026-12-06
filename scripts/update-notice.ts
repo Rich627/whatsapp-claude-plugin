@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.33.4",
+      notes: [
+        "Linked device: fixes a 405 login loop after restart when the client version lookup failed.",
+      ],
+    },
+    {
       version: "0.33.3",
       notes: [
         "Linked device: the connected notice reaches the session once per process; routine reconnects only go to the log.",
