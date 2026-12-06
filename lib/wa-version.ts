@@ -57,7 +57,7 @@ export function makeWaVersionResolver(opts: {
   ttlMs?: number;
   retryMs?: number;
   sourceTimeoutMs?: number;
-}): () => Promise<Resolved> {
+}) {
   const now = opts.now ?? Date.now;
   const ttl = opts.ttlMs ?? WA_VERSION_TTL_MS;
   const retry = opts.retryMs ?? WA_VERSION_RETRY_MS;
@@ -67,9 +67,21 @@ export function makeWaVersionResolver(opts: {
   let validUntil = 0;
   let currentIsFetched = false;
 
-  return async () => {
+  const rejectedUntil = new Map<string, number>();
+
+  function rejectVersion(version: WaVersion): void {
+    const key = version.join(".");
+    rejectedUntil.set(key, now() + retry);
+    if (current?.join(".") === key) validUntil = 0;
+  }
+
+  async function resolve(): Promise<Resolved | null> {
     if (current && now() < validUntil)
       return { version: current, fetched: currentIsFetched, changed: false };
+    const time = now();
+    for (const [key, until] of rejectedUntil) {
+      if (until <= time) rejectedUntil.delete(key);
+    }
     let fetched: WaVersion | null = null;
     for (const source of opts.sources) {
       try {
@@ -78,18 +90,27 @@ export function makeWaVersionResolver(opts: {
           sourceTimeout,
         );
         const v = isLatest ? asVersion(version) : null;
-        if (v) {
+        if (v && !rejectedUntil.has(v.join("."))) {
           fetched = v;
           break;
         }
       } catch {}
     }
     if (fetched) lastFetched = fetched;
-    const next = fetched ?? lastFetched ?? opts.pinned;
+    const fallback =
+      lastFetched && !rejectedUntil.has(lastFetched.join("."))
+        ? lastFetched
+        : opts.pinned;
+    const next = fetched ?? fallback;
+    // All known revisions got a 405. Let the connection loop wait one retry
+    // interval before it tries these sources or the pin again.
+    if (rejectedUntil.has(next.join("."))) return null;
     const changed = !current || next.join(".") !== current.join(".");
     current = next;
     currentIsFetched = fetched !== null;
     validUntil = now() + (fetched ? ttl : retry);
     return { version: next, fetched: currentIsFetched, changed };
-  };
+  }
+
+  return { resolve, rejectVersion };
 }

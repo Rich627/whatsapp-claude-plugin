@@ -36,7 +36,11 @@ import makeWASocket, {
   type proto,
 } from "@whiskeysockets/baileys";
 import { CloudApiSocket, readCloudApiConfig, type Json } from "./lib/cloud-api";
-import { makeWaVersionResolver, type WaVersion } from "./lib/wa-version";
+import {
+  makeWaVersionResolver,
+  WA_VERSION_RETRY_MS,
+  type WaVersion,
+} from "./lib/wa-version";
 import {
   channelProvider,
   configuredValue,
@@ -5821,19 +5825,20 @@ async function requestAndAnnouncePairingCode(
 // WhatsApp rejects logins from a client version it considers too old (428 on
 // 2026-07-14, 405 on 2026-12-05), so the version is fetched at connect time;
 // lib/wa-version.ts has the sources, the fallback order and the retry rule.
-// The pin is only the last resort, when no source has answered since start:
-// a version WhatsApp is known to accept, never Baileys' baked-in default.
+// Use the verified pin when no usable fetched version is available.
 const PINNED_WA_VERSION: WaVersion = [2, 3000, 1056491763]; // verified working 2026-12-05
-const resolveWaVersionOnce = makeWaVersionResolver({
+const waVersions = makeWaVersionResolver({
   sources: [fetchLatestWaWebVersion, fetchLatestBaileysVersion],
   pinned: PINNED_WA_VERSION,
 });
 
-async function resolveWaWebVersion(): Promise<WaVersion> {
-  const { version, fetched, changed } = await resolveWaVersionOnce();
+async function resolveWaWebVersion(): Promise<WaVersion | null> {
+  const resolved = await waVersions.resolve();
+  if (!resolved) return null;
+  const { version, fetched, changed } = resolved;
   if (changed || !fetched) {
     logDiag(
-      `${LOG_PREFIX}: using WA Web version ${version.join(".")} (${fetched ? "fetched" : "fallback: no version source answered"})\n`,
+      `${LOG_PREFIX}: using WA Web version ${version.join(".")} (${fetched ? "fetched" : "fallback: no usable version from sources"})\n`,
     );
   }
   return version;
@@ -5963,6 +5968,13 @@ async function connectWhatsApp(): Promise<void> {
   state.keys = caseSafeKeys(state.keys);
   const needsPairing = !state.creds.registered;
   const version = await resolveWaWebVersion();
+  if (!version) {
+    logDiag(
+      `${LOG_PREFIX}: all known WA Web versions received 405; retrying in ${WA_VERSION_RETRY_MS / 1000}s\n`,
+    );
+    scheduleReconnect(WA_VERSION_RETRY_MS);
+    return;
+  }
   const myGeneration = ++pairingGeneration;
 
   const baileysSock = makeWASocket({
@@ -6265,6 +6277,8 @@ async function connectWhatsApp(): Promise<void> {
         return;
       }
       logDiag(`${LOG_PREFIX}: disconnected (reason: ${reason})\n`);
+
+      if (statusCode === 405) waVersions.rejectVersion(version);
 
       if (statusCode === DisconnectReason.loggedOut) {
         // Device was unlinked — auth is invalid and there is no reconnect
