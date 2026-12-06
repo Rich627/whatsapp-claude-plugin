@@ -57,6 +57,19 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.33.5",
+      notes: [
+        "Linked device: retries another client version if WhatsApp rejects login with 405.",
+      ],
+    },
+    {
+      version: "0.33.4",
+      notes: [
+        "Linked device: fixes a 405 login loop after restart when the client version lookup failed.",
+        "Watchdog: a frozen agent screen no longer counts as busy. Re-copy scripts/watchdog.sh to get it.",
+      ],
+    },
+    {
       version: "0.33.3",
       notes: [
         "Linked device: the connected notice reaches the session once per process; routine reconnects only go to the log.",

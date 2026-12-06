@@ -21,6 +21,7 @@ import { z } from "zod";
 import makeWASocket, {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   DisconnectReason,
   downloadMediaMessage,
   getContentType,
@@ -35,6 +36,11 @@ import makeWASocket, {
   type proto,
 } from "@whiskeysockets/baileys";
 import { CloudApiSocket, readCloudApiConfig, type Json } from "./lib/cloud-api";
+import {
+  makeWaVersionResolver,
+  WA_VERSION_RETRY_MS,
+  type WaVersion,
+} from "./lib/wa-version";
 import {
   channelProvider,
   configuredValue,
@@ -5816,39 +5822,26 @@ async function requestAndAnnouncePairingCode(
 }
 
 // ─── WA Web client version ─────────────────────────────────────────────
-// Baileys rc.9 bakes in WA Web version 2.3000.1034074495, which WhatsApp
-// servers started rejecting on 2026-07-14: every login (restored auth AND
-// fresh pairing) died ~4s in with a silent "Connection Terminated" (428)
-// before ever reaching 'open'. Fetch the current version from Baileys master
-// at connect time instead. If the fetch fails it returns the stale baked-in
-// default (isLatest: false), so fall back to a pin that is known to still
-// log in — never the baked default.
-const PINNED_WA_VERSION: [number, number, number] = [2, 3000, 1035194821]; // verified working 2026-07-18
-const WA_VERSION_TTL_MS = 6 * 60 * 60 * 1000;
-let waVersion: [number, number, number] | null = null;
-let waVersionFetchedAt = 0;
+// WhatsApp rejects logins from a client version it considers too old (428 on
+// 2026-07-14, 405 on 2026-12-05), so the version is fetched at connect time;
+// lib/wa-version.ts has the sources, the fallback order and the retry rule.
+// Use the verified pin when no usable fetched version is available.
+const PINNED_WA_VERSION: WaVersion = [2, 3000, 1056491763]; // verified working 2026-12-05
+const waVersions = makeWaVersionResolver({
+  sources: [fetchLatestWaWebVersion, fetchLatestBaileysVersion],
+  pinned: PINNED_WA_VERSION,
+});
 
-async function resolveWaWebVersion(): Promise<[number, number, number]> {
-  if (waVersion && Date.now() - waVersionFetchedAt < WA_VERSION_TTL_MS)
-    return waVersion;
-  let fetched: [number, number, number] | null = null;
-  try {
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    if (isLatest && Array.isArray(version) && version.length === 3) {
-      fetched = version as [number, number, number];
-    }
-  } catch {}
-  // On fetch failure keep the last good version if we have one, else the pin.
-  // Stamp fetchedAt either way so reconnect loops don't hammer the network.
-  const next = fetched ?? waVersion ?? PINNED_WA_VERSION;
-  if (!waVersion || next.join(".") !== waVersion.join(".")) {
+async function resolveWaWebVersion(): Promise<WaVersion | null> {
+  const resolved = await waVersions.resolve();
+  if (!resolved) return null;
+  const { version, fetched, changed } = resolved;
+  if (changed || !fetched) {
     logDiag(
-      `${LOG_PREFIX}: using WA Web version ${next.join(".")} (${fetched ? "fetched" : "pinned fallback"})\n`,
+      `${LOG_PREFIX}: using WA Web version ${version.join(".")} (${fetched ? "fetched" : "fallback: no usable version from sources"})\n`,
     );
   }
-  waVersion = next;
-  waVersionFetchedAt = Date.now();
-  return waVersion;
+  return version;
 }
 
 type PermissionReaction = {
@@ -5975,6 +5968,13 @@ async function connectWhatsApp(): Promise<void> {
   state.keys = caseSafeKeys(state.keys);
   const needsPairing = !state.creds.registered;
   const version = await resolveWaWebVersion();
+  if (!version) {
+    logDiag(
+      `${LOG_PREFIX}: all known WA Web versions received 405; retrying in ${WA_VERSION_RETRY_MS / 1000}s\n`,
+    );
+    scheduleReconnect(WA_VERSION_RETRY_MS);
+    return;
+  }
   const myGeneration = ++pairingGeneration;
 
   const baileysSock = makeWASocket({
@@ -6277,6 +6277,8 @@ async function connectWhatsApp(): Promise<void> {
         return;
       }
       logDiag(`${LOG_PREFIX}: disconnected (reason: ${reason})\n`);
+
+      if (statusCode === 405) waVersions.rejectVersion(version);
 
       if (statusCode === DisconnectReason.loggedOut) {
         // Device was unlinked — auth is invalid and there is no reconnect
