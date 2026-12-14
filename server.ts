@@ -98,6 +98,12 @@ import {
   readReceiptsEnabled,
 } from "./lib/read-receipts";
 import {
+  reactedOwnMessage,
+  reactionEmoji,
+  reactionsEnabled,
+  reactionText,
+} from "./lib/reactions";
+import {
   parseTypingMaxMinutes,
   TYPING_REFRESH_MS,
   TypingIndicator,
@@ -279,6 +285,10 @@ const ATTACH_DIRS =
 // once it has been delivered to Claude. Linked device only; the rules for
 // which message and which key are in lib/read-receipts.ts.
 const READ_RECEIPTS = readReceiptsEnabled(process.env.WHATSAPP_READ_RECEIPTS);
+// Default off: WHATSAPP_REACTIONS=1 delivers a reaction on one of the agent's
+// own messages as an inbound message (handleReaction). The rules for which
+// message and what text are in lib/reactions.ts.
+const REACTIONS = reactionsEnabled(process.env.WHATSAPP_REACTIONS);
 // How long any stored log line lives (why one horizon, and why it is capped:
 // resolveTtlMs in lib/message-view.ts). Read here, not in the lib, so the lib
 // stays pure. TTL_NOTE is logged at startup rather than here - logDiag's own
@@ -2498,6 +2508,10 @@ interface MessageLogEntry {
   image_path?: string;
   attachment_kind?: string;
   group_name?: string;
+  /** A reply sent as several WhatsApp messages (text chunks, each file) is
+   *  logged once, under its first id; these are the ids of the other parts,
+   *  so a reaction on any of them is still found (lib/reactions.ts). */
+  part_ids?: string[];
 }
 
 function persistMessage(entry: MessageLogEntry): void {
@@ -3106,6 +3120,12 @@ const mcp = new Server(
       'Messages from WhatsApp arrive as <channel source="whatsapp" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       "",
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions. WhatsApp supports any emoji for reactions (no whitelist restriction).',
+      ...(REACTIONS
+        ? [
+            "",
+            'A reaction someone puts on one of your messages arrives as a message starting "[Reaction]", with the emoji in the reaction attribute and the id of your message in reaction_to. Treat it as their answer to that message (a ✅ on a question is a yes). A plain acknowledgement needs no reply.',
+          ]
+        : []),
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
       "",
@@ -4059,6 +4079,7 @@ const handleToolCall = async (
             ...(outGroupName && outGroupName !== chat_id
               ? { group_name: outGroupName }
               : {}),
+            ...(sentIds.length > 1 ? { part_ids: sentIds.slice(1) } : {}),
           });
         }
 
@@ -5247,6 +5268,104 @@ async function handlePollVote(
   if (TYPING_LOOP_MS > 0) typing.start(chatJid);
 }
 
+// ─── Reactions on the agent's own messages ──────────────────────────────
+
+// WHATSAPP_REACTIONS=1 only. A reaction is a message of its own (its key is
+// stamped by WhatsApp: the chat it arrived in and who sent it) that points at
+// another message by an id the reactor's client chose. So the reactor goes
+// through the same gate as a poll voter (pollVoteAllowed: gate() with
+// mint=false, mention not required), and the id is only looked up in our own
+// log: a reaction is delivered when it is on a message the agent sent to
+// this same chat (any part of it: a later text chunk or a photo counts), and
+// dropped without a trace otherwise. A permission
+// request has no log line, so its reactions stay with
+// handlePermissionReactions alone.
+async function handleReaction(
+  msg: WAMessage,
+  reaction: proto.Message.IReactionMessage,
+  backlog: boolean,
+): Promise<void> {
+  const chatJid = msg.key.remoteJid!;
+  if (chatJid.endsWith("@broadcast") || chatJid.endsWith("@newsletter")) return;
+  // The echo of a reaction this server sent (react tool, ack reaction).
+  if (wasSentByServer(msg.key.id)) return;
+  const targetId = reaction.key?.id;
+  // No emoji is a reaction being removed: nothing to tell the agent.
+  const emoji = reactionEmoji(reaction.text);
+  if (!targetId || !emoji) return;
+  const isGroup = chatJid.endsWith("@g.us");
+  const fromMe = !!msg.key.fromMe;
+  const reactorJid = fromMe
+    ? ownJid
+    : jidNormalizedUser(isGroup ? (msg.key.participant ?? "") : chatJid);
+  if (!reactorJid) return;
+  if (!fromMe) await ensureLidResolved(reactorJid);
+  if (!pollVoteAllowed(chatJid, reactorJid, fromMe)) return;
+  let log = "";
+  try {
+    log = readFileSync(MESSAGE_LOG, "utf8");
+  } catch {}
+  const target = reactedOwnMessage(log, targetId, chatJid, contactKey);
+  if (target === undefined) return;
+  // A replayed reaction (same message id) was already delivered.
+  if (msg.key.id && logContainsId(log, msg.key.id)) return;
+
+  const reactorName = fromMe
+    ? ownerDisplayName()
+    : displaySenderName(msg.pushName, reactorJid);
+  const text = neutralizeChannelTag(reactionText(reactorName, emoji, target));
+  const timestamp = Number(msg.messageTimestamp ?? 0);
+  const ts = new Date(
+    timestamp > 0 ? timestamp * 1000 : Date.now(),
+  ).toISOString();
+  const groupName = isGroup ? await resolveGroupName(chatJid) : undefined;
+  const messageId = msg.key.id ?? `reaction-${Date.now()}`;
+  // Logged like any inbound message, so catch_up and unreplied show it and a
+  // backlog reaction (made while the server was offline) is not lost.
+  persistMessage({
+    id: messageId,
+    chat_id: chatJid,
+    user: reactorName,
+    user_id: reactorJid,
+    text,
+    ts,
+    replied: false,
+    direction: "in",
+    ...(groupName && groupName !== chatJid ? { group_name: groupName } : {}),
+  });
+  if (backlog) return;
+  const notifyParams = {
+    content: text,
+    meta: {
+      chat_id: chatJid,
+      message_id: messageId,
+      user: reactorName,
+      user_id: reactorJid,
+      ts,
+      reaction: emoji,
+      reaction_to: targetId,
+      ...(ACCOUNT_NAME ? { account: ACCOUNT_NAME } : {}),
+      ...(isGroup
+        ? {
+            chat_type: "group",
+            group_name: groupName,
+            group_config_path: groupConfigPath(chatJid),
+            group_memory_path: groupMemoryPath(chatJid),
+          }
+        : {}),
+    },
+  };
+  mcp
+    .notification({
+      method: "notifications/claude/channel",
+      params: notifyParams,
+    })
+    .catch((err) => {
+      logDiag(`${LOG_PREFIX}: failed to deliver reaction to Claude: ${err}\n`);
+    });
+  broadcastToSecondaries("notifications/claude/channel", notifyParams);
+}
+
 async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   if (!msg.message) return;
   if (!msg.key.remoteJid) return;
@@ -5256,6 +5375,12 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // was dropped as empty, after the ack reaction had already gone out.
   const pollUpdate = normalizeMessageContent(msg.message)?.pollUpdateMessage;
   if (pollUpdate) return handlePollVote(msg, pollUpdate, backlog);
+  // Off (the default), a reaction takes the route below exactly as before
+  // and is dropped there as empty.
+  const reaction = REACTIONS
+    ? normalizeMessageContent(msg.message)?.reactionMessage
+    : undefined;
+  if (reaction) return handleReaction(msg, reaction, backlog);
   // fromMe: our own echo, or the owner typing on their phone.
   if (msg.key.fromMe) {
     if (wasSentByServer(msg.key.id)) return;
@@ -5928,8 +6053,11 @@ async function connectCloudApi(): Promise<void> {
       if (message.key.id && messageAlreadyLogged(message.key.id)) return;
       await handleMessage(message, isOfflineBacklog(message));
     },
-    onReaction: async (reaction) => {
+    onReaction: async (reaction, message) => {
       await handlePermissionReactions([reaction]);
+      // The webhook entry carries Meta's timestamp, so a reaction re-delivered
+      // from while we were offline is backlog like any other message.
+      if (REACTIONS) await handleMessage(message, isOfflineBacklog(message));
     },
     onStatus: (status) => {
       // Cloud accepts a send with 200 + id and reports the failure later

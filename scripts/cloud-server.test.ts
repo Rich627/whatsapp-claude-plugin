@@ -27,7 +27,7 @@ type CloudServer = Awaited<ReturnType<typeof startCloudServer>>;
  *  existing `dir` to restart over the same state (messages.jsonl survives). */
 async function startCloudServer(
   access: Record<string, unknown>,
-  options: { dir?: string } = {},
+  options: { dir?: string; env?: Record<string, string> } = {},
 ) {
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), "wa-cloud-server-"));
   const graphLog = join(dir, "graph-fixture.jsonl");
@@ -70,6 +70,7 @@ async function startCloudServer(
     WHATSAPP_CLOUD_VERIFY_TOKEN: "test-verify-token",
     WHATSAPP_CLOUD_WEBHOOK_PORT: String(port),
     WHATSAPP_QUIET: "1",
+    ...options.env,
   };
   const child = spawn(
     "bun",
@@ -639,6 +640,166 @@ test("Cloud sends permission requests only to an ownerExplicit owner", async () 
     expect(server.stderr()).not.toContain(
       "permission_request request-explicit not sent",
     );
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+test("Cloud delivers a reaction on the agent's own message, and only that", async () => {
+  const stranger = "886900000002@s.whatsapp.net";
+  const access = {
+    dmPolicy: "allowlist",
+    allowFrom: [owner],
+    owner,
+    ownerExplicit: true,
+    groups: {},
+    pending: {},
+    ackReaction: "👀",
+  };
+  const environment = { env: { WHATSAPP_REACTIONS: "1" } };
+  let server = await startCloudServer(
+    { ...access, allowFrom: [owner, stranger] },
+    environment,
+  );
+  const reactions = () =>
+    server.notifications.filter((entry) => entry.params?.meta?.reaction);
+  try {
+    // sent-1: a reply to the owner. sent-2: a message to someone else, who is
+    // then taken off the allowlist.
+    await server.tool("reply", { chat_id: owner, text: "Shall I book it?" });
+    await server.tool("reply", { chat_id: stranger, text: "Other chat" });
+    writeFileSync(server.accessPath, JSON.stringify(access));
+    expect(server.graphSends()).toHaveLength(2);
+
+    // Not delivered: a sender off the allowlist reacting to the message they
+    // were sent, the owner naming a message that went to another chat, an id
+    // this server never sent, and a reaction being removed.
+    await server.deliver("886900000002", "stranger-reaction", "✅", "sent-2");
+    await server.deliver("886900000001", "foreign-reaction", "✅", "sent-2");
+    await server.deliver("886900000001", "unknown-reaction", "✅", "nope");
+    await server.deliver("886900000001", "removed-reaction", "", "sent-1");
+
+    // A reaction on a permission request answers it and is not forwarded.
+    server.send(permissionRequest("request-reaction"));
+    await until(() => server.graphSends().length === 3);
+    await server.deliver("886900000001", "permission-reaction", "👍", "sent-3");
+    await until(() =>
+      server.notifications.some(
+        (entry) =>
+          entry.method === "notifications/claude/channel/permission" &&
+          entry.params.request_id === "request-reaction",
+      ),
+    );
+
+    // Made while the server was offline: logged for catch_up, not pushed.
+    const tenMinutesAgo = Math.floor((Date.now() - 10 * 60_000) / 1000);
+    await server.deliver(
+      "886900000001",
+      "backlog-reaction",
+      "👍",
+      "sent-1",
+      tenMinutesAgo,
+    );
+    await until(() =>
+      server.loggedLines().some((line) => line.id === "backlog-reaction"),
+    );
+
+    // A reply split into several messages is logged once, under its first
+    // id; a reaction on a later part (a chunk here, a photo in practice) is
+    // still a reaction on that reply.
+    writeFileSync(
+      server.accessPath,
+      JSON.stringify({ ...access, textChunkLimit: 10 }),
+    );
+    const before = server.graphSends().length;
+    await server.tool("reply", {
+      chat_id: owner,
+      text: "0123456789 Second part?",
+    });
+    const parts = server.graphSends().length - before;
+    expect(parts).toBeGreaterThan(1);
+    writeFileSync(server.accessPath, JSON.stringify(access));
+    await server.deliver(
+      "886900000001",
+      "part-reaction",
+      "👍",
+      `sent-${before + parts}`,
+    );
+    await until(() => server.notified("part-reaction"));
+    expect(
+      server.notifications.find(
+        (entry) => entry.params?.meta?.message_id === "part-reaction",
+      ).params,
+    ).toMatchObject({
+      content:
+        '[Reaction] 886900000001 reacted 👍 to your message: "0123456789 Second part?"',
+      meta: { reaction_to: `sent-${before + parts}` },
+    });
+
+    // Delivered: the owner reacting to the reply they were sent.
+    await server.deliver("886900000001", "owner-reaction", "✅", "sent-1");
+    await until(() => server.notified("owner-reaction"));
+    // The queue is in order, so everything above has been handled by now.
+    expect(reactions()).toHaveLength(2);
+    const { content, meta } = reactions()[1].params;
+    expect(content).toBe(
+      '[Reaction] 886900000001 reacted ✅ to your message: "Shall I book it?"',
+    );
+    expect(meta).toMatchObject({
+      chat_id: owner,
+      message_id: "owner-reaction",
+      user_id: owner,
+      reaction: "✅",
+      reaction_to: "sent-1",
+    });
+    expect(
+      server
+        .loggedLines()
+        .filter((line) => line.text.startsWith("[Reaction]"))
+        .map((line) => line.id),
+    ).toEqual(["backlog-reaction", "part-reaction", "owner-reaction"]);
+    expect(server.text(await server.tool("unreplied"))).toContain(
+      "[Reaction] 886900000001 reacted 👍",
+    );
+    // Nothing went out in answer: no ack reaction on a reaction, no pairing
+    // text to the stranger.
+    expect(server.graphSends()).toHaveLength(3 + parts);
+
+    // Meta re-delivers a webhook after a restart: the same reaction is not a
+    // second message.
+    await server.close({ keepDir: true });
+    server = await startCloudServer(access, {
+      ...environment,
+      dir: server.dir,
+    });
+    await server.deliver("886900000001", "owner-reaction", "✅", "sent-1");
+    await server.deliver("886900000001", "after-replay", "still there?");
+    await until(() => server.notified("after-replay"));
+    expect(reactions()).toHaveLength(0);
+    expect(
+      server.loggedLines().filter((line) => line.id === "owner-reaction"),
+    ).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+test("Cloud forwards no reaction unless WHATSAPP_REACTIONS=1", async () => {
+  const server = await startCloudServer({
+    dmPolicy: "allowlist",
+    allowFrom: [owner],
+    groups: {},
+    pending: {},
+  });
+  try {
+    await server.tool("reply", { chat_id: owner, text: "Shall I book it?" });
+    await server.deliver("886900000001", "owner-reaction", "✅", "sent-1");
+    await server.deliver("886900000001", "after-reaction", "yes please");
+    await until(() => server.notified("after-reaction"));
+    expect(server.notified("owner-reaction")).toBe(false);
+    expect(
+      server.loggedLines().some((line) => line.id === "owner-reaction"),
+    ).toBe(false);
   } finally {
     await server.close();
   }

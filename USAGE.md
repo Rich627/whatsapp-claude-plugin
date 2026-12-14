@@ -196,6 +196,14 @@ With it set, only files received into `~/.whatsapp-channel/inbox/` or living und
 
 Votes are encrypted with a secret that only the poll's sender and its recipients hold. The server keeps that secret for every poll it sends, in `~/.whatsapp-channel/polls.json`, for 30 days (at most 200 polls). It cannot read votes on a poll it did not send (one created by hand on the phone, or sent before this version), or on a poll older than that.
 
+## Reactions
+
+**Off by default.** Set `WHATSAPP_REACTIONS=1` (in the environment or `~/.whatsapp-channel/.env`) and an emoji reaction on a message the assistant sent comes back to it as an ordinary inbound message, for example `[Reaction] Akash reacted ✅ to your message: "Shall I book it?"`, with the emoji in `reaction` and the id of the reacted-to message in `reaction_to` in its meta. Without it a reaction never reaches the assistant, so a 👍 on a question goes unanswered. It is opt-in because every forwarded reaction is a turn for the assistant.
+
+A reaction goes through the same access gate as a message from that chat, minus the mention requirement (a reaction on our own message is addressed to us), and never creates a pairing code. Only a reaction on a message the assistant sent to that same chat is delivered: reactions on other people's messages, on messages you typed yourself, and on messages no longer in `messages.jsonl` (older than `WHATSAPP_MESSAGE_TTL_DAYS`) are dropped without a trace. A reply sent as several messages (a long text split into parts, each photo or file) counts as one: a reaction on any part is delivered and quotes the reply's text. Removing a reaction is not reported. The quote is the end of the message, where the question usually is. Like a poll vote, a reaction is listed by `catch_up` and `unreplied` as waiting until the assistant next replies in that chat, even when it needed no answer; one made while the server was offline is listed there but not pushed.
+
+Reactions on a [permission request](#permission-relay) are unaffected: they answer the request and are never forwarded. Works on linked device and Cloud API.
+
 ## Dual-account setup
 
 You can run two WhatsApp accounts simultaneously — for example, your personal number and a dedicated bot number (WhatsApp Business or a second SIM). Each account runs as a separate MCP server with its own auth, allowlist, and state directory.

@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.34.0",
+      notes: [
+        "WHATSAPP_REACTIONS=1 delivers emoji reactions on Claude's messages to the session (default off).",
+      ],
+    },
+    {
       version: "0.33.5",
       notes: [
         "Linked device: retries another client version if WhatsApp rejects login with 405.",
