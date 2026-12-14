@@ -18,41 +18,52 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** The emoji to show, or "" for none (a removed reaction arrives as empty
  *  text). The text is sender-chosen, so only its first grapheme is kept, and
- *  only when it is a pictograph: one whole emoji, ZWJ sequences and skin
- *  tones included, never a letter or a sentence. */
+ *  only when it is one whole emoji, never a letter or a sentence: a
+ *  pictograph (ZWJ sequences, skin tones and tag flags start with one), a
+ *  country flag (two regional indicators) or a keycap (1️⃣, #️⃣). */
 export function reactionEmoji(raw: string | null | undefined): string {
   const text = safeName(raw)?.trim() ?? "";
   const first = graphemes.segment(text)[Symbol.iterator]().next().value;
   const emoji = first?.segment ?? "";
-  if (!/^\p{Extended_Pictographic}/u.test(emoji)) return "";
-  return emoji.length > MAX_EMOJI_LENGTH ? "" : emoji;
+  if (emoji.length > MAX_EMOJI_LENGTH) return "";
+  return /^\p{Extended_Pictographic}/u.test(emoji) ||
+    /^\p{Regional_Indicator}{2}$/u.test(emoji) ||
+    /^[0-9#*]\uFE0F?\u20E3$/u.test(emoji)
+    ? emoji
+    : "";
 }
 
-/**
- * The text of the message a reaction points at, when that message is one the
- * agent sent to this same chat; undefined otherwise. The reacted-to id is
- * whatever the reactor's client put in the stanza, so it is only ever a
- * lookup into our own log: only an agent-sent line (not an inbound message,
- * not one the owner typed by hand) whose chat is the chat the reaction
- * arrived in. A reply sent as several WhatsApp messages (text chunks, each
- * photo) has one line, under its first id with the rest in `part_ids`, so a
- * reaction on any part finds it. `key` maps a jid to its comparable form
- * (server.ts's contactKey), since one chat is known as a phone jid and as an
- * @lid.
- */
-export function reactedOwnMessage(
-  logText: string,
+/** Within this many ms of an edit, a reaction may have been made on either
+ *  version: the two times come from different clocks. */
+const EDIT_AMBIGUOUS_MS = 5_000;
+
+/** What a reaction was put on: the text to quote, and how it relates to an
+ *  edit of that message. "edited" means the reaction came after the edit and
+ *  `text` is the edited text; "before-edit" means it came before and `text`
+ *  is the reply as sent; "around-edit" means it was too close to tell. */
+export interface ReactedMessage {
+  text: string;
+  edit?: "edited" | "before-edit" | "around-edit";
+}
+
+type LogEntry = Record<string, unknown>;
+
+/** The agent-sent line for `messageId` in this chat (any part of a reply),
+ *  and its index in `lines`; undefined when there is none. */
+function findOwnLine(
+  lines: string[],
   messageId: string,
   chatId: string,
   key: (jid: string) => string,
-): string | undefined {
+): { index: number; entry: LogEntry } | undefined {
   if (!messageId || !chatId) return undefined;
   // Cheap filter before parsing; the parsed fields below are what decide.
   const quoted = JSON.stringify(messageId);
-  for (const line of logText.split("\n")) {
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
     if (!line.includes(quoted)) continue;
     try {
-      const entry = JSON.parse(line) as Record<string, unknown>;
+      const entry = JSON.parse(line) as LogEntry;
       const isPart =
         Array.isArray(entry.part_ids) && entry.part_ids.includes(messageId);
       if (
@@ -63,23 +74,94 @@ export function reactedOwnMessage(
         typeof entry.text === "string" &&
         key(entry.chat_id) === key(chatId)
       )
-        return entry.text;
+        return { index, entry };
     } catch {}
   }
   return undefined;
 }
 
+/**
+ * The message a reaction points at, when it is one the agent sent to this
+ * same chat; undefined otherwise. The reacted-to id is whatever the reactor's
+ * client put in the stanza, so it is only ever a lookup into our own log:
+ * only an agent-sent line (not an inbound message, not one the owner typed by
+ * hand) whose chat is the chat the reaction arrived in. A reply sent as
+ * several WhatsApp messages (text chunks, each photo) has one line, under its
+ * first id with the rest in `part_ids`, so a reaction on any part finds it.
+ * `key` maps a jid to its comparable form (server.ts's contactKey), since one
+ * chat is known as a phone jid and as an @lid.
+ *
+ * An edited message (recordEdit) is quoted by what the reactor saw, judged
+ * by `reactedAt` (ms) against the edit's time. Only the part edited is
+ * affected: a reaction on another part of the same reply is quoted as usual.
+ */
+export function reactedOwnMessage(
+  logText: string,
+  messageId: string,
+  chatId: string,
+  key: (jid: string) => string,
+  reactedAt = Number.POSITIVE_INFINITY,
+): ReactedMessage | undefined {
+  const found = findOwnLine(logText.split("\n"), messageId, chatId, key);
+  if (!found) return undefined;
+  const sent = found.entry.text as string;
+  const edits = found.entry.edits as Record<string, unknown> | undefined;
+  const edit = edits?.[messageId] as
+    { text?: unknown; at?: unknown } | undefined;
+  if (typeof edit?.text !== "string" || typeof edit.at !== "number")
+    return { text: sent };
+  if (Math.abs(reactedAt - edit.at) <= EDIT_AMBIGUOUS_MS)
+    return { text: edit.text, edit: "around-edit" };
+  return reactedAt > edit.at
+    ? { text: edit.text, edit: "edited" }
+    : { text: sent, edit: "before-edit" };
+}
+
+/**
+ * `logText` with an edit of `messageId` (`at`: ms) recorded on the
+ * agent-sent line it belongs to, replacing any earlier edit of that message;
+ * undefined when no such line is in the log. The line keeps the text as
+ * sent, which is what catch_up shows.
+ */
+export function recordEdit(
+  logText: string,
+  messageId: string,
+  chatId: string,
+  key: (jid: string) => string,
+  text: string,
+  at: number,
+): string | undefined {
+  const lines = logText.split("\n");
+  const found = findOwnLine(lines, messageId, chatId, key);
+  if (!found) return undefined;
+  const edits = {
+    ...(found.entry.edits as object | undefined),
+    [messageId]: { text, at },
+  };
+  lines[found.index] = JSON.stringify({ ...found.entry, edits });
+  return lines.join("\n");
+}
+
+const EDIT_WORDS = {
+  edited: "your edited message",
+  "before-edit": "your message before you edited it",
+  "around-edit": "your message, which was edited around then",
+};
+
 /** The text the agent receives for one reaction: who, which emoji, and the
- *  end of the message it was put on (where the question usually is). */
+ *  end of the message it was put on (where the question usually is). An
+ *  edit says so, so a ✅ on "£50?" is not read as approving the "£80?" it
+ *  was edited to. */
 export function reactionText(
   reactor: string,
   emoji: string,
-  message: string,
+  target: ReactedMessage,
 ): string {
-  const flat = Array.from(message.replace(/\s+/g, " ").trim());
+  const flat = Array.from(target.text.replace(/\s+/g, " ").trim());
   const quote =
     flat.length > MAX_QUOTE_CHARS
       ? "…" + flat.slice(-MAX_QUOTE_CHARS).join("")
       : flat.join("");
-  return `[Reaction] ${reactor} reacted ${emoji} to your message: "${quote}"`;
+  const what = target.edit ? EDIT_WORDS[target.edit] : "your message";
+  return `[Reaction] ${reactor} reacted ${emoji} to ${what}: "${quote}"`;
 }

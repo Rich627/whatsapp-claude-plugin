@@ -4,6 +4,7 @@ import {
   reactionEmoji,
   reactionsEnabled,
   reactionText,
+  recordEdit,
 } from "./reactions";
 
 describe("reactionsEnabled", () => {
@@ -48,6 +49,22 @@ describe("reactionEmoji", () => {
     expect(reactionEmoji("7")).toBe("");
   });
 
+  test("keeps a country flag and a keycap (review: 🇹🇼 and 1️⃣ were refused)", () => {
+    for (const emoji of ["🇹🇼", "🇬🇧", "1️⃣", "#️⃣", "*️⃣", "0\u20E3"])
+      expect(reactionEmoji(emoji)).toBe(emoji);
+    expect(reactionEmoji("🇹🇼 and more")).toBe("🇹🇼");
+    // A subdivision flag is a tag sequence on a pictograph.
+    const scotland = "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+    expect(reactionEmoji(scotland)).toBe(scotland);
+  });
+
+  test("half a flag, a bare digit or a letter keycap is no emoji", () => {
+    expect(reactionEmoji("🇹")).toBe("");
+    expect(reactionEmoji("1")).toBe("");
+    expect(reactionEmoji("1\uFE0F")).toBe("");
+    expect(reactionEmoji("a\u20E3")).toBe("");
+  });
+
   test("one pictograph stacked with combining marks is refused", () => {
     expect(reactionEmoji("👍" + "\u0301".repeat(200))).toBe("");
   });
@@ -70,17 +87,19 @@ describe("reactedOwnMessage", () => {
 
   test("finds the agent's own message in the chat the reaction came from", () => {
     const log = [line({ ...sent, id: "OTHER" }), line(sent)].join("\n") + "\n";
-    expect(reactedOwnMessage(log, "OUT1", chat, same)).toBe("Shall I book it?");
+    expect(reactedOwnMessage(log, "OUT1", chat, same)).toEqual({
+      text: "Shall I book it?",
+    });
   });
 
   test("finds a reply by any of its parts (later chunks, photos)", () => {
     const reply = { ...sent, part_ids: ["PHOTO1", "PHOTO2"] };
-    expect(reactedOwnMessage(line(reply), "PHOTO2", chat, same)).toBe(
-      "Shall I book it?",
-    );
-    expect(reactedOwnMessage(line(reply), "OUT1", chat, same)).toBe(
-      "Shall I book it?",
-    );
+    expect(reactedOwnMessage(line(reply), "PHOTO2", chat, same)).toEqual({
+      text: "Shall I book it?",
+    });
+    expect(reactedOwnMessage(line(reply), "OUT1", chat, same)).toEqual({
+      text: "Shall I book it?",
+    });
     expect(
       reactedOwnMessage(
         line(reply),
@@ -111,9 +130,9 @@ describe("reactedOwnMessage", () => {
   test("the same chat under its @lid is found through the key function", () => {
     const lid = "99990001@lid";
     const key = (jid: string) => (jid === lid ? chat : jid);
-    expect(reactedOwnMessage(line(sent), "OUT1", lid, key)).toBe(
-      "Shall I book it?",
-    );
+    expect(reactedOwnMessage(line(sent), "OUT1", lid, key)).toEqual({
+      text: "Shall I book it?",
+    });
     expect(reactedOwnMessage(line(sent), "OUT1", lid, same)).toBeUndefined();
   });
 
@@ -150,24 +169,132 @@ describe("reactedOwnMessage", () => {
 
 describe("reactionText", () => {
   test("names the reactor, the emoji and the message", () => {
-    expect(reactionText("Akash", "✅", "Shall I book it?")).toBe(
+    expect(reactionText("Akash", "✅", { text: "Shall I book it?" })).toBe(
       '[Reaction] Akash reacted ✅ to your message: "Shall I book it?"',
     );
   });
 
   test("flattens whitespace and quotes the end of a long message", () => {
-    const text = reactionText("Akash", "👍", "line one\n\nline two");
+    const text = reactionText("Akash", "👍", { text: "line one\n\nline two" });
     expect(text).toContain('"line one line two"');
-    const long = reactionText(
-      "Akash",
-      "👍",
-      "x".repeat(200) + " Shall I book it?",
-    );
+    const long = reactionText("Akash", "👍", {
+      text: "x".repeat(200) + " Shall I book it?",
+    });
     expect(long).toEndWith(`: "…${"x".repeat(63)} Shall I book it?"`);
   });
 
   test("does not cut a long message through an emoji", () => {
-    const long = reactionText("Akash", "👍", "😀".repeat(100));
+    const long = reactionText("Akash", "👍", { text: "😀".repeat(100) });
     expect(long).toContain(`"…${"😀".repeat(80)}"`);
+  });
+});
+
+describe("edits", () => {
+  const same = (jid: string) => jid;
+  const chat = "15551230001@s.whatsapp.net";
+  const sent = {
+    id: "OUT1",
+    chat_id: chat,
+    user: "You",
+    user_id: "self",
+    text: "Book it for £50?",
+    ts: "2026-01-01T00:00:00.000Z",
+    replied: true,
+    direction: "out",
+    part_ids: ["P2"],
+  };
+  const editedAt = Date.parse("2026-01-01T00:10:00Z");
+  const log = recordEdit(
+    JSON.stringify(sent),
+    "OUT1",
+    chat,
+    same,
+    "Book it for £80?",
+    editedAt,
+  )!;
+  const reacted = (id: string, at: number) =>
+    reactedOwnMessage(log, id, chat, same, at);
+
+  test("a reaction well after the edit quotes the edited text, and says so", () => {
+    const target = reacted("OUT1", editedAt + 60_000);
+    expect(target).toEqual({ text: "Book it for £80?", edit: "edited" });
+    expect(reactionText("Akash", "✅", target!)).toBe(
+      '[Reaction] Akash reacted ✅ to your edited message: "Book it for £80?"',
+    );
+  });
+
+  test("a reaction well before the edit quotes the text as sent", () => {
+    const target = reacted("OUT1", editedAt - 60_000);
+    expect(target).toEqual({ text: "Book it for £50?", edit: "before-edit" });
+    expect(reactionText("Akash", "✅", target!)).toBe(
+      '[Reaction] Akash reacted ✅ to your message before you edited it: "Book it for £50?"',
+    );
+  });
+
+  test("a reaction within seconds of the edit is flagged as ambiguous", () => {
+    for (const at of [editedAt - 3_000, editedAt, editedAt + 3_000]) {
+      const target = reacted("OUT1", at);
+      expect(target?.edit).toBe("around-edit");
+      expect(reactionText("Akash", "✅", target!)).toBe(
+        '[Reaction] Akash reacted ✅ to your message, which was edited around then: "Book it for £80?"',
+      );
+    }
+  });
+
+  test("a reaction on another, unedited part of the reply is not flagged", () => {
+    expect(reacted("P2", editedAt + 60_000)).toEqual({
+      text: "Book it for £50?",
+    });
+  });
+
+  test("a second edit replaces the first; the line keeps its text and id first", () => {
+    const twice = recordEdit(log, "OUT1", chat, same, "£90?", editedAt + 1);
+    expect(twice).toStartWith('{"id":"OUT1",');
+    expect(JSON.parse(twice!)).toMatchObject({
+      text: "Book it for £50?",
+      edits: { OUT1: { text: "£90?", at: editedAt + 1 } },
+    });
+  });
+
+  test("an edit is only recorded on the agent's own line in that chat", () => {
+    const hand = JSON.stringify({ ...sent, by: "owner" });
+    const inbound = JSON.stringify({ ...sent, direction: "in" });
+    for (const other of [hand, inbound])
+      expect(recordEdit(other, "OUT1", chat, same, "x", 1)).toBeUndefined();
+    expect(
+      recordEdit(
+        JSON.stringify(sent),
+        "OUT1",
+        "x@s.whatsapp.net",
+        same,
+        "x",
+        1,
+      ),
+    ).toBeUndefined();
+    expect(
+      recordEdit(JSON.stringify(sent), "NOPE", chat, same, "x", 1),
+    ).toBeUndefined();
+  });
+
+  test("recording leaves the other lines alone", () => {
+    const other = JSON.stringify({ ...sent, id: "OTHER", part_ids: [] });
+    const lines = recordEdit(
+      [other, JSON.stringify(sent), ""].join("\n"),
+      "OUT1",
+      chat,
+      same,
+      "x",
+      1,
+    )!.split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe(other);
+    expect(lines[2]).toBe("");
+  });
+
+  test("a damaged edit entry is ignored", () => {
+    const damaged = JSON.stringify({ ...sent, edits: { OUT1: { text: 7 } } });
+    expect(reactedOwnMessage(damaged, "OUT1", chat, same)).toEqual({
+      text: "Book it for £50?",
+    });
   });
 });

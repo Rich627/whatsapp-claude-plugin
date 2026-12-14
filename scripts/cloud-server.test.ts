@@ -31,6 +31,9 @@ async function startCloudServer(
 ) {
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), "wa-cloud-server-"));
   const graphLog = join(dir, "graph-fixture.jsonl");
+  // While this file exists, a message send numbered past the count it holds
+  // waits: a reply's later parts can be held back mid-send.
+  const holdPath = join(dir, "graph-hold");
   const preload = join(dir, "graph-fixture.ts");
   const accessPath = join(dir, "access.json");
   writeFileSync(accessPath, JSON.stringify(access));
@@ -38,8 +41,9 @@ async function startCloudServer(
   writeFileSync(
     preload,
     `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync, readFileSync } from "node:fs";
     let nextId = 0;
+    const holdPath = ${JSON.stringify(holdPath)};
     globalThis.fetch = async (url, init) => {
       if (!String(url).startsWith("https://graph.facebook.com/")) throw new Error("Unexpected fixture URL");
       if (init?.body instanceof FormData) {
@@ -48,6 +52,8 @@ async function startCloudServer(
         return Response.json({ id: "55555" });
       }
       const payload = init?.body ? JSON.parse(init.body) : null;
+      while (payload && existsSync(holdPath) && nextId >= Number(readFileSync(holdPath, "utf8")))
+        await new Promise((resolve) => setTimeout(resolve, 20));
       appendFileSync(${JSON.stringify(graphLog)}, JSON.stringify({ payload }) + "\\n");
       return Response.json(payload ? { messages: [{ id: "sent-" + (++nextId) }] } : { display_phone_number: "+886 900000000", verified_name: "Test Business" });
     };
@@ -214,6 +220,7 @@ async function startCloudServer(
   return {
     dir,
     accessPath,
+    holdPath,
     preload,
     environment,
     replies,
@@ -778,6 +785,48 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
     expect(reactions()).toHaveLength(0);
     expect(
       server.loggedLines().filter((line) => line.id === "owner-reaction"),
+    ).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+test("Cloud delivers a reaction on a reply's first part while later parts are still sending", async () => {
+  const access = {
+    dmPolicy: "allowlist",
+    allowFrom: [owner],
+    owner,
+    ownerExplicit: true,
+    groups: {},
+    pending: {},
+    textChunkLimit: 10,
+  };
+  const server = await startCloudServer(access, {
+    env: { WHATSAPP_REACTIONS: "1" },
+  });
+  try {
+    // Hold every send after the first, so the reply stops mid-way.
+    writeFileSync(server.holdPath, "1");
+    const sending = server.tool("reply", {
+      chat_id: owner,
+      text: "0123456789 Book it now?",
+    });
+    await until(() => server.graphSends().length === 1);
+    await server.deliver("886900000001", "early-reaction", "✅", "sent-1");
+    await until(() => server.notified("early-reaction"));
+    expect(
+      server.notifications.find(
+        (entry) => entry.params?.meta?.message_id === "early-reaction",
+      ).params.content,
+    ).toBe(
+      '[Reaction] 886900000001 reacted ✅ to your message: "0123456789 Book it now?"',
+    );
+    rmSync(server.holdPath);
+    await sending;
+    expect(server.graphSends().length).toBeGreaterThan(1);
+    // The reply's own line still lands, under its first id.
+    expect(
+      server.loggedLines().filter((line) => line.id === "sent-1"),
     ).toHaveLength(1);
   } finally {
     await server.close();
