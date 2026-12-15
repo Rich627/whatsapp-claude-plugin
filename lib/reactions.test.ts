@@ -247,13 +247,78 @@ describe("edits", () => {
     });
   });
 
-  test("a second edit replaces the first; the line keeps its text and id first", () => {
-    const twice = recordEdit(log, "OUT1", chat, same, "£90?", editedAt + 1);
+  // £50 → £80 → £90: every version is kept, so a reaction made while £80
+  // showing quotes £80 even when handled after the £90 edit, and the £80
+  // edit replayed late (a backlog) neither replaces £90 nor repeats.
+  const secondAt = editedAt + 120_000;
+  const twice = recordEdit(
+    log,
+    "OUT1",
+    chat,
+    same,
+    "Book it for £90?",
+    secondAt,
+  )!;
+
+  test("each edit is kept in time order; the line keeps its text and id first", () => {
     expect(twice).toStartWith('{"id":"OUT1",');
-    expect(JSON.parse(twice!)).toMatchObject({
+    expect(JSON.parse(twice)).toMatchObject({
       text: "Book it for £50?",
-      edits: { OUT1: { text: "£90?", at: editedAt + 1 } },
+      edits: {
+        OUT1: [
+          { text: "Book it for £80?", at: editedAt },
+          { text: "Book it for £90?", at: secondAt },
+        ],
+      },
     });
+  });
+
+  test("a reaction quotes the version showing when it was made", () => {
+    const at = (when: number) =>
+      reactedOwnMessage(twice, "OUT1", chat, same, when);
+    expect(at(editedAt - 60_000)).toEqual({
+      text: "Book it for £50?",
+      edit: "before-edit",
+    });
+    expect(at(editedAt + 60_000)).toEqual({
+      text: "Book it for £80?",
+      edit: "edited",
+    });
+    expect(at(secondAt + 60_000)).toEqual({
+      text: "Book it for £90?",
+      edit: "edited",
+    });
+    expect(at(secondAt - 2_000)).toEqual({
+      text: "Book it for £90?",
+      edit: "around-edit",
+    });
+  });
+
+  test("an older edit replayed late does not replace a newer one", () => {
+    const replayed = recordEdit(
+      twice,
+      "OUT1",
+      chat,
+      same,
+      "Book it for £80?",
+      editedAt,
+    )!;
+    expect(replayed).toBe(twice);
+    const reordered = recordEdit(
+      recordEdit(JSON.stringify(sent), "OUT1", chat, same, "£90?", secondAt)!,
+      "OUT1",
+      chat,
+      same,
+      "£80?",
+      editedAt,
+    )!;
+    expect(JSON.parse(reordered).edits.OUT1).toEqual([
+      { text: "£80?", at: editedAt },
+      { text: "£90?", at: secondAt },
+    ]);
+    expect(
+      reactedOwnMessage(reordered, "OUT1", chat, same, secondAt + 60_000),
+    ).toEqual({ text: "£90?", edit: "edited" });
   });
 
   test("an edit is only recorded on the agent's own line in that chat", () => {
@@ -289,6 +354,16 @@ describe("edits", () => {
     expect(lines).toHaveLength(3);
     expect(lines[0]).toBe(other);
     expect(lines[2]).toBe("");
+  });
+
+  test("a line keeping only the latest edit, as an object, is still read", () => {
+    const single = JSON.stringify({
+      ...sent,
+      edits: { OUT1: { text: "Book it for £80?", at: editedAt } },
+    });
+    expect(
+      reactedOwnMessage(single, "OUT1", chat, same, editedAt + 60_000),
+    ).toEqual({ text: "Book it for £80?", edit: "edited" });
   });
 
   test("a damaged edit entry is ignored", () => {

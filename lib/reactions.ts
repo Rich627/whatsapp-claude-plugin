@@ -47,6 +47,22 @@ export interface ReactedMessage {
 }
 
 type LogEntry = Record<string, unknown>;
+type Edit = { text: string; at: number };
+
+/** The recorded edits of `messageId` on its line, oldest first. */
+function editsOf(entry: LogEntry, messageId: string): Edit[] {
+  const list = (entry.edits as Record<string, unknown> | null | undefined)?.[
+    messageId
+  ];
+  // A lone object: a line written when only the latest edit was kept.
+  const all = Array.isArray(list) ? list : list ? [list] : [];
+  return all
+    .filter(
+      (edit): edit is Edit =>
+        typeof edit?.text === "string" && typeof edit?.at === "number",
+    )
+    .sort((a, b) => a.at - b.at);
+}
 
 /** The agent-sent line for `messageId` in this chat (any part of a reply),
  *  and its index in `lines`; undefined when there is none. */
@@ -91,9 +107,10 @@ function findOwnLine(
  * `key` maps a jid to its comparable form (server.ts's contactKey), since one
  * chat is known as a phone jid and as an @lid.
  *
- * An edited message (recordEdit) is quoted by what the reactor saw, judged
- * by `reactedAt` (ms) against the edit's time. Only the part edited is
- * affected: a reaction on another part of the same reply is quoted as usual.
+ * An edited message (recordEdit) is quoted as it stood at `reactedAt` (ms):
+ * the last edit before then, or the text as sent if there was none. Only the
+ * part edited is affected: a reaction on another part of the same reply is
+ * quoted as usual.
  */
 export function reactedOwnMessage(
   logText: string,
@@ -105,23 +122,29 @@ export function reactedOwnMessage(
   const found = findOwnLine(logText.split("\n"), messageId, chatId, key);
   if (!found) return undefined;
   const sent = found.entry.text as string;
-  const edits = found.entry.edits as Record<string, unknown> | undefined;
-  const edit = edits?.[messageId] as
-    { text?: unknown; at?: unknown } | undefined;
-  if (typeof edit?.text !== "string" || typeof edit.at !== "number")
-    return { text: sent };
-  if (Math.abs(reactedAt - edit.at) <= EDIT_AMBIGUOUS_MS)
-    return { text: edit.text, edit: "around-edit" };
-  return reactedAt > edit.at
-    ? { text: edit.text, edit: "edited" }
+  const edits = editsOf(found.entry, messageId);
+  if (!edits.length) return { text: sent };
+  // Too close to an edit to tell which side the reaction was on: quote the
+  // newer version, flagged.
+  if (edits.some((edit) => Math.abs(reactedAt - edit.at) <= EDIT_AMBIGUOUS_MS))
+    return {
+      text: edits
+        .filter((edit) => edit.at <= reactedAt + EDIT_AMBIGUOUS_MS)
+        .at(-1)!.text,
+      edit: "around-edit",
+    };
+  const shown = edits.filter((edit) => edit.at < reactedAt).at(-1);
+  return shown
+    ? { text: shown.text, edit: "edited" }
     : { text: sent, edit: "before-edit" };
 }
 
 /**
- * `logText` with an edit of `messageId` (`at`: ms) recorded on the
- * agent-sent line it belongs to, replacing any earlier edit of that message;
- * undefined when no such line is in the log. The line keeps the text as
- * sent, which is what catch_up shows.
+ * `logText` with an edit of `messageId` (`at`: ms) added to the edits kept on
+ * the agent-sent line it belongs to, in time order: an edit replayed late
+ * (from a backlog) lands before any newer one, and one already recorded at
+ * that time is replaced, not repeated. Undefined when no such line is in the
+ * log. The line keeps the text as sent, which is what catch_up shows.
  */
 export function recordEdit(
   logText: string,
@@ -134,9 +157,14 @@ export function recordEdit(
   const lines = logText.split("\n");
   const found = findOwnLine(lines, messageId, chatId, key);
   if (!found) return undefined;
+  const versions = editsOf(found.entry, messageId).filter(
+    (edit) => edit.at !== at,
+  );
+  versions.push({ text, at });
+  versions.sort((a, b) => a.at - b.at);
   const edits = {
     ...(found.entry.edits as object | undefined),
-    [messageId]: { text, at },
+    [messageId]: versions,
   };
   lines[found.index] = JSON.stringify({ ...found.entry, edits });
   return lines.join("\n");

@@ -32,8 +32,10 @@ async function startCloudServer(
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), "wa-cloud-server-"));
   const graphLog = join(dir, "graph-fixture.jsonl");
   // While this file exists, a message send numbered past the count it holds
-  // waits: a reply's later parts can be held back mid-send.
+  // waits: a reply's later parts can be held back mid-send. While failPath
+  // exists, such a send fails instead.
   const holdPath = join(dir, "graph-hold");
+  const failPath = join(dir, "graph-fail");
   const preload = join(dir, "graph-fixture.ts");
   const accessPath = join(dir, "access.json");
   writeFileSync(accessPath, JSON.stringify(access));
@@ -44,6 +46,7 @@ async function startCloudServer(
     import { appendFileSync, existsSync, readFileSync } from "node:fs";
     let nextId = 0;
     const holdPath = ${JSON.stringify(holdPath)};
+    const failPath = ${JSON.stringify(failPath)};
     globalThis.fetch = async (url, init) => {
       if (!String(url).startsWith("https://graph.facebook.com/")) throw new Error("Unexpected fixture URL");
       if (init?.body instanceof FormData) {
@@ -54,6 +57,8 @@ async function startCloudServer(
       const payload = init?.body ? JSON.parse(init.body) : null;
       while (payload && existsSync(holdPath) && nextId >= Number(readFileSync(holdPath, "utf8")))
         await new Promise((resolve) => setTimeout(resolve, 20));
+      if (payload && existsSync(failPath) && nextId >= Number(readFileSync(failPath, "utf8")))
+        return Response.json({ error: { code: 131000 } }, { status: 500 });
       appendFileSync(${JSON.stringify(graphLog)}, JSON.stringify({ payload }) + "\\n");
       return Response.json(payload ? { messages: [{ id: "sent-" + (++nextId) }] } : { display_phone_number: "+886 900000000", verified_name: "Test Business" });
     };
@@ -221,6 +226,7 @@ async function startCloudServer(
     dir,
     accessPath,
     holdPath,
+    failPath,
     preload,
     environment,
     replies,
@@ -809,7 +815,7 @@ test("Cloud delivers a reaction on a reply's first part while later parts are st
     writeFileSync(server.holdPath, "1");
     const sending = server.tool("reply", {
       chat_id: owner,
-      text: "0123456789 Book it now?",
+      text: "Good news! Book it?",
     });
     await until(() => server.graphSends().length === 1);
     await server.deliver("886900000001", "early-reaction", "✅", "sent-1");
@@ -819,7 +825,8 @@ test("Cloud delivers a reaction on a reply's first part while later parts are st
         (entry) => entry.params?.meta?.message_id === "early-reaction",
       ).params.content,
     ).toBe(
-      '[Reaction] 886900000001 reacted ✅ to your message: "0123456789 Book it now?"',
+      // Only what has gone out: the question has not been seen yet.
+      '[Reaction] 886900000001 reacted ✅ to your message: "Good news!"',
     );
     rmSync(server.holdPath);
     await sending;
@@ -828,6 +835,44 @@ test("Cloud delivers a reaction on a reply's first part while later parts are st
     expect(
       server.loggedLines().filter((line) => line.id === "sent-1"),
     ).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+test("Cloud still finds a reply's sent parts when a later part fails", async () => {
+  const server = await startCloudServer(
+    {
+      dmPolicy: "allowlist",
+      allowFrom: [owner],
+      owner,
+      ownerExplicit: true,
+      groups: {},
+      pending: {},
+      textChunkLimit: 10,
+    },
+    { env: { WHATSAPP_REACTIONS: "1" } },
+  );
+  try {
+    // The first part goes out; the second fails.
+    writeFileSync(server.failPath, "1");
+    const result = await server.tool("reply", {
+      chat_id: owner,
+      text: "Good news! Book it?",
+    });
+    expect(result.isError).toBe(true);
+    expect(server.graphSends()).toHaveLength(1);
+    // The part that went out is logged, with only its own text.
+    expect(
+      server.loggedLines().filter((line) => line.id === "sent-1"),
+    ).toMatchObject([{ text: "Good news!", direction: "out" }]);
+    await server.deliver("886900000001", "late-reaction", "✅", "sent-1");
+    await until(() => server.notified("late-reaction"));
+    expect(
+      server.notifications.find(
+        (entry) => entry.params?.meta?.message_id === "late-reaction",
+      ).params.content,
+    ).toBe('[Reaction] 886900000001 reacted ✅ to your message: "Good news!"');
   } finally {
     await server.close();
   }

@@ -2500,18 +2500,19 @@ interface MessageLogEntry {
    *  logged once, under its first id; these are the ids of the other parts,
    *  so a reaction on any of them is still found (lib/reactions.ts). */
   part_ids?: string[];
-  /** WHATSAPP_REACTIONS=1 only: the latest edit of each part of this reply
-   *  that was edited (edit_message, or the owner on their phone), by message
-   *  id, so a reaction quotes what it was put on. `text` stays as sent
-   *  (lib/reactions.ts). */
-  edits?: Record<string, { text: string; at: number }>;
+  /** WHATSAPP_REACTIONS=1 only: every edit of each part of this reply that
+   *  was edited (edit_message, or the owner on their phone), by message id,
+   *  oldest first, so a reaction quotes the version it was put on. `text`
+   *  stays as sent (lib/reactions.ts). */
+  edits?: Record<string, { text: string; at: number }[]>;
 }
 
 // The parts of a reply still being sent, by message id. reply logs its one
 // line only after the last part has gone out, and a reaction on the first
 // part can arrive before that (a long text in chunks, a photo uploading);
 // handleReaction looks here as well as in the log so it is not lost. Entries
-// live from the part's send until the reply's line is written (or it fails).
+// live from the part's send until the reply's line is written, which a failed
+// later send does too, with the parts that did go out.
 const repliesInFlight = new Map<string, { chat_id: string; text: string }>();
 
 /** Records an edit of an agent-sent message on its log line (see
@@ -3980,13 +3981,41 @@ const handleToolCall = async (
         const replyMode = access.replyToMode ?? "first";
         const docThreshold = access.docModeThreshold ?? 0;
         const sentIds: string[] = [];
-        // What the reply's log line will say, known before the first send so
-        // each part can be put in repliesInFlight as it goes out.
         const outText =
           text || (files.length ? `(sent ${files.length} file(s))` : "");
-        const noteSent = (id: string) => {
+        // Each part goes into repliesInFlight as it goes out, all sharing one
+        // entry whose text is what has been sent so far: a ✅ on the first
+        // part must not quote a question still waiting to go out.
+        const inFlight = { chat_id, text: "" };
+        let filesSent = 0;
+        const noteSent = (id: string, sentSoFar: string) => {
           sentIds.push(id);
-          if (outText) repliesInFlight.set(id, { chat_id, text: outText });
+          inFlight.text = sentSoFar || outText;
+          repliesInFlight.set(id, inFlight);
+        };
+        // The reply's one log line, for catch_up and reactions: the full
+        // text once every part is out, or, if a send failed, the parts that
+        // did go out, so a reaction on them is still found.
+        let logged = false;
+        const logReply = async (lineText: string) => {
+          logged = true;
+          const outGroupName = chat_id.endsWith("@g.us")
+            ? await resolveGroupName(chat_id)
+            : undefined;
+          persistMessage({
+            id: sentIds[0] ?? `out-${Date.now()}`,
+            chat_id,
+            user: "You",
+            user_id: sock?.user?.id ?? "self",
+            text: lineText,
+            ts: new Date().toISOString(),
+            replied: true,
+            direction: "out",
+            ...(outGroupName && outGroupName !== chat_id
+              ? { group_name: outGroupName }
+              : {}),
+            ...(sentIds.length > 1 ? { part_ids: sentIds.slice(1) } : {}),
+          });
         };
         try {
           const quotedMsg = reply_to
@@ -4029,7 +4058,7 @@ const handleToolCall = async (
             );
             if (sent?.key) {
               trackSent(sent.key);
-              if (sent.key.id) noteSent(sent.key.id);
+              if (sent.key.id) noteSent(sent.key.id, preview);
             }
             const docSent = await sock.sendMessage(chat_id, {
               document: readFileSync(docPath),
@@ -4043,11 +4072,14 @@ const handleToolCall = async (
             });
             if (docSent?.key) {
               trackSent(docSent.key);
-              if (docSent.key.id) noteSent(docSent.key.id);
+              if (docSent.key.id) noteSent(docSent.key.id, text);
             }
             rmSync(docPath, { force: true });
           } else {
             const chunks = chunk(text, limit, mode);
+            // Where the chunk just sent ends in `text` (chunk() only drops
+            // newlines between chunks), so a part's text so far is exact.
+            let end = 0;
 
             for (let i = 0; i < chunks.length; i++) {
               const shouldQuote =
@@ -4062,9 +4094,10 @@ const handleToolCall = async (
                 mentionContent(formatted, mentionJids, tagAll, allByList),
                 opts ?? undefined,
               );
+              end = text.indexOf(chunks[i]!, end) + chunks[i]!.length;
               if (sent?.key) {
                 trackSent(sent.key);
-                if (sent.key.id) noteSent(sent.key.id);
+                if (sent.key.id) noteSent(sent.key.id, text.slice(0, end));
               }
             }
           }
@@ -4085,9 +4118,11 @@ const handleToolCall = async (
             } finally {
               if (voiceNote) typing.stop(chat_id, true, recordingGen);
             }
+            filesSent++;
             if (sent?.key) {
               trackSent(sent.key);
-              if (sent.key.id) noteSent(sent.key.id);
+              if (sent.key.id)
+                noteSent(sent.key.id, text || `(sent ${filesSent} file(s))`);
             }
           }
 
@@ -4097,26 +4132,9 @@ const handleToolCall = async (
           typing.stop(chat_id, false, typingMark);
 
           // Log the outbound reply for catch_up — full original text once, not per chunk
-          if (outText) {
-            const outGroupName = chat_id.endsWith("@g.us")
-              ? await resolveGroupName(chat_id)
-              : undefined;
-            persistMessage({
-              id: sentIds[0] ?? `out-${Date.now()}`,
-              chat_id,
-              user: "You",
-              user_id: sock.user?.id ?? "self",
-              text: outText,
-              ts: new Date().toISOString(),
-              replied: true,
-              direction: "out",
-              ...(outGroupName && outGroupName !== chat_id
-                ? { group_name: outGroupName }
-                : {}),
-              ...(sentIds.length > 1 ? { part_ids: sentIds.slice(1) } : {}),
-            });
-          }
+          if (outText) await logReply(outText);
         } finally {
+          if (!logged && sentIds.length) await logReply(inFlight.text);
           for (const id of sentIds) repliesInFlight.delete(id);
         }
 
@@ -5346,8 +5364,8 @@ async function handleReaction(
   if (!pollVoteAllowed(chatJid, reactorJid, fromMe)) return;
   const timestamp = Number(msg.messageTimestamp ?? 0);
   // The log and repliesInFlight are read together, with no await between:
-  // reply moves its parts from one to the other in one synchronous step
-  // (persistMessage, then the finally after it), so a part is always in one.
+  // reply writes its line before it clears its parts from repliesInFlight,
+  // so a part is always in one or both.
   let log = "";
   try {
     log = readFileSync(MESSAGE_LOG, "utf8");
