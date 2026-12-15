@@ -52,7 +52,8 @@ type Edit = { text: string; at: number };
 /** One WhatsApp message of a reply (a text chunk, a file): its own text,
  *  which is what a reaction on it is about, and its edits, oldest first. A
  *  reply's log line keeps these by message id in `parts` once it has more
- *  than one part or an edit; a line without them is one part, its `text`. */
+ *  than one part or an edit. Only an explicit single-message source lets
+ *  us quote the top-level text when there is no map. */
 export interface Part {
   text: string;
   edits?: Edit[];
@@ -88,7 +89,12 @@ function partOf(entry: LogEntry, messageId: string): Part | undefined {
         .sort((a, b) => a.at - b.at),
     };
   }
-  return entry.id === messageId && typeof entry.text === "string"
+  // Older logs stored the whole reply under its first id. Never infer
+  // a single message from a missing (or incomplete) parts map.
+  return entry.reactionSource === "single" &&
+    parts === undefined &&
+    entry.id === messageId &&
+    typeof entry.text === "string"
     ? { text: entry.text }
     : undefined;
 }
@@ -166,7 +172,17 @@ export function reactedOwnMessage(
   reactedAt = Number.POSITIVE_INFINITY,
 ): ReactedMessage | undefined {
   const found = findOwnLine(logText.split("\n"), messageId, chatId, key);
-  return found && quotePart(found.part, reactedAt);
+  if (!found) return undefined;
+  const target = quotePart(found.part, reactedAt);
+  // 0.34.0 could create a one-id map by editing a pre-upgrade row.
+  // Its edits are specific to that id, but its original may be combined.
+  if (
+    target.edit === "before-edit" &&
+    found.entry.reactionSource === undefined &&
+    Object.keys(found.entry.parts as object).length === 1
+  )
+    return undefined;
+  return target;
 }
 
 /**

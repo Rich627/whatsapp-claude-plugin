@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -780,6 +781,21 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
     // Meta re-delivers a webhook after a restart: the same reaction is not a
     // second message.
     await server.close({ keepDir: true });
+    const legacy = ["Good news! Book it?", "Good news!"].map((text, index) => ({
+      id: `legacy-${index}`,
+      chat_id: owner,
+      user: "You",
+      user_id: "self",
+      text,
+      ts: new Date().toISOString(),
+      replied: true,
+      direction: "out",
+    }));
+    for (const row of legacy)
+      appendFileSync(
+        join(server.dir, "messages.jsonl"),
+        JSON.stringify(row) + "\n",
+      );
     server = await startCloudServer(access, {
       ...environment,
       dir: server.dir,
@@ -791,6 +807,32 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
     expect(
       server.loggedLines().filter((line) => line.id === "owner-reaction"),
     ).toHaveLength(1);
+
+    for (const row of legacy)
+      await server.deliver("886900000001", "on-" + row.id, "✅", row.id);
+    await server.deliver("886900000001", "fresh-single", "✅", "sent-1");
+    await server.deliver(
+      "886900000001",
+      "fresh-first",
+      "✅",
+      `sent-${before + 1}`,
+    );
+    await until(
+      () => server.notified("fresh-single") && server.notified("fresh-first"),
+    );
+    expect(reactions().map((entry) => entry.params.content)).toEqual([
+      expect.stringContaining('"Shall I book it?"'),
+      expect.stringContaining('"0123456789"'),
+    ]);
+    const rows = server.loggedLines();
+    expect(rows.filter((row) => row.id.startsWith("legacy-"))).toEqual(legacy);
+    expect(rows.some((row) => row.id.startsWith("on-legacy-"))).toBe(false);
+    expect(rows.find((row) => row.id === "sent-1").reactionSource).toBe(
+      "single",
+    );
+    expect(
+      rows.find((row) => row.id === `sent-${before + 1}`).reactionSource,
+    ).toBe("parts");
   } finally {
     await server.close();
   }

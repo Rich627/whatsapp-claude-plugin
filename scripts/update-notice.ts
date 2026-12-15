@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.34.1",
+      notes: [
+        "Reactions on older replies are skipped when the exact message text is unknown.",
+      ],
+    },
+    {
       version: "0.34.0",
       notes: [
         "WHATSAPP_REACTIONS=1 delivers emoji reactions on Claude's messages to the session (default off).",

@@ -84,7 +84,29 @@ describe("reactedOwnMessage", () => {
     ts: "2026-01-01T00:00:00.000Z",
     replied: true,
     direction: "out",
+    reactionSource: "single",
   };
+
+  test("legacy rows cannot distinguish a short split reply from a single message", () => {
+    const { reactionSource, ...legacy } = sent;
+    for (const text of ["Good news! Book it?", "Good news!"]) {
+      const log = line({ ...legacy, text });
+      expect(reactedOwnMessage(log, "OUT1", chat, same)).toBeUndefined();
+      expect(recordEdit(log, "OUT1", chat, same, "New", 1000)).toBeUndefined();
+    }
+  });
+
+  test("an incomplete map never falls back to the combined text", () => {
+    for (const parts of [
+      undefined,
+      {},
+      { OUT1: {} },
+      { P2: { text: "Book it?" } },
+    ]) {
+      const log = line({ ...sent, reactionSource: "parts", parts });
+      expect(reactedOwnMessage(log, "OUT1", chat, same)).toBeUndefined();
+    }
+  });
 
   test("finds the agent's own message in the chat the reaction came from", () => {
     const log = [line({ ...sent, id: "OTHER" }), line(sent)].join("\n") + "\n";
@@ -369,7 +391,8 @@ describe("edits", () => {
   });
 
   test("a one-part reply keeps its edits in parts once edited", () => {
-    const { parts: _none, ...single } = sent;
+    const { parts: _none, ...original } = sent;
+    const single = { ...original, reactionSource: "single" };
     const edited = recordEdit(
       JSON.stringify(single),
       "OUT1",
@@ -387,6 +410,23 @@ describe("edits", () => {
     expect(
       reactedOwnMessage(edited, "OUT1", chat, same, editedAt + 60_000),
     ).toEqual({ text: "Book it for £80?", edit: "edited" });
+  });
+
+  test("a legacy edit can identify the edited text but cannot prove the original", () => {
+    const text = "Good news! Book it?";
+    const parts = {
+      OUT1: { text, edits: [{ text: "Great news!", at: editedAt }] },
+    };
+    const row = JSON.stringify({ ...sent, text, parts });
+    expect(
+      reactedOwnMessage(row, "OUT1", chat, same, editedAt - 60000),
+    ).toBeUndefined();
+    expect(
+      reactedOwnMessage(row, "OUT1", chat, same, editedAt + 60000),
+    ).toEqual({
+      text: "Great news!",
+      edit: "edited",
+    });
   });
 
   test("a damaged edit entry is ignored", () => {
