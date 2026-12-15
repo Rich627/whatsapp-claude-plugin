@@ -33,7 +33,7 @@ import makeWASocket, {
   type WAMessage,
   type WAMessageKey,
   type BaileysEventMap,
-  type proto,
+  proto,
 } from "@whiskeysockets/baileys";
 import { CloudApiSocket, readCloudApiConfig, type Json } from "./lib/cloud-api";
 import {
@@ -98,6 +98,16 @@ import {
   readReceiptsEnabled,
 } from "./lib/read-receipts";
 import {
+  quotePart,
+  reactedOwnMessage,
+  reactionEmoji,
+  reactionsEnabled,
+  reactionText,
+  recordEdit,
+  RepliesInFlight,
+  type Part,
+} from "./lib/reactions";
+import {
   parseTypingMaxMinutes,
   TYPING_REFRESH_MS,
   TypingIndicator,
@@ -111,6 +121,7 @@ import {
   processStartTime,
 } from "./lib/start-time";
 import { logContainsId } from "./lib/message-log-probe";
+import { groupGate } from "./lib/group-gate";
 import { ownerStamp, parsePermissionReply } from "./lib/owner";
 import {
   type AgedOut,
@@ -279,6 +290,10 @@ const ATTACH_DIRS =
 // once it has been delivered to Claude. Linked device only; the rules for
 // which message and which key are in lib/read-receipts.ts.
 const READ_RECEIPTS = readReceiptsEnabled(process.env.WHATSAPP_READ_RECEIPTS);
+// Default off: WHATSAPP_REACTIONS=1 delivers a reaction on one of the agent's
+// own messages as an inbound message (handleReaction). The rules for which
+// message and what text are in lib/reactions.ts.
+const REACTIONS = reactionsEnabled(process.env.WHATSAPP_REACTIONS);
 // How long any stored log line lives (why one horizon, and why it is capped:
 // resolveTtlMs in lib/message-view.ts). Read here, not in the lib, so the lib
 // stays pure. TTL_NOTE is logged at startup rather than here - logDiag's own
@@ -2043,27 +2058,13 @@ function gate(
   // Group
   const policy = access.groups[remoteJid];
   if (!policy) return { action: "drop" };
-  const groupAllowFrom = policy.allowFrom ?? [];
-  if (groupAllowFrom.length > 0 && !isAllowedJid(senderJid, groupAllowFrom)) {
-    return { action: "drop" };
-  }
-  const requireMention = policy.requireMention ?? false;
-  if (
-    requireMention &&
-    !isMentioned(text, mentionedJids, access.mentionPatterns)
-  ) {
-    // The one drop the log CAN keep (see handleMessage): the group is
-    // configured and the sender is allowed, the message just was not for us.
-    // Unless the owner opted this group out (`context: false`), in which
-    // case even this drop stores nothing - decided here, where the policy
-    // is already in hand, so handleMessage never re-reads access for a drop.
-    return {
-      action: "drop",
-      reason: "no-mention",
-      keepContext: policy.context !== false,
-    };
-  }
-  return { action: "deliver", access };
+  const result = groupGate(
+    policy,
+    senderJid,
+    () => isMentioned(text, mentionedJids, access.mentionPatterns),
+    isAllowedJid,
+  );
+  return result.action === "deliver" ? { action: "deliver", access } : result;
 }
 
 function isMentioned(
@@ -2498,6 +2499,45 @@ interface MessageLogEntry {
   image_path?: string;
   attachment_kind?: string;
   group_name?: string;
+  /** A reply sent as several WhatsApp messages (text chunks, each file) is
+   *  logged once, under its first id; this has every part by its message id,
+   *  with its own text and, WHATSAPP_REACTIONS=1 only, its edits
+   *  (edit_message, or the owner on their phone), so a reaction quotes the
+   *  part it was put on as it stood then. Also on a one-part reply once it is
+   *  edited. `text` stays the whole reply as sent (lib/reactions.ts). */
+  parts?: Record<string, Part>;
+}
+
+// The parts of replies still being sent: handleReaction and persistEdit look
+// here as well as in the log (lib/reactions.ts).
+const repliesInFlight = new RepliesInFlight((jid) => contactKey(jid));
+
+/** Records an edit of an agent-sent message on its log line (see
+ *  MessageLogEntry.parts), or on its part still sending; nothing for any
+ *  other message, or with reactions off. */
+function persistEdit(
+  chatId: string,
+  messageId: string,
+  text: string,
+  at: number,
+): void {
+  if (!REACTIONS) return;
+  // A part still sending: the edit goes onto the reply's line with it.
+  if (repliesInFlight.edit(messageId, chatId, text, at)) return;
+  try {
+    if (!existsSync(MESSAGE_LOG)) return;
+    const updated = recordEdit(
+      readFileSync(MESSAGE_LOG, "utf8"),
+      messageId,
+      chatId,
+      contactKey,
+      text,
+      at,
+    );
+    if (updated !== undefined) writeFileSync(MESSAGE_LOG, updated);
+  } catch (err) {
+    logDiag(`${LOG_PREFIX}: failed to record edit: ${err}\n`);
+  }
 }
 
 function persistMessage(entry: MessageLogEntry): void {
@@ -3106,6 +3146,12 @@ const mcp = new Server(
       'Messages from WhatsApp arrive as <channel source="whatsapp" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       "",
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions. WhatsApp supports any emoji for reactions (no whitelist restriction).',
+      ...(REACTIONS
+        ? [
+            "",
+            'A reaction someone puts on one of your messages arrives as a message starting "[Reaction]", with the emoji in the reaction attribute and the id of your message in reaction_to. Treat it as their answer to that message (a ✅ on a question is a yes). A plain acknowledgement needs no reply. If it says the reaction was to your message before you edited it, or around when you edited it, it is not approval of the current text: check before acting on it.',
+          ]
+        : []),
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
       "",
@@ -3934,132 +3980,172 @@ const handleToolCall = async (
         const replyMode = access.replyToMode ?? "first";
         const docThreshold = access.docModeThreshold ?? 0;
         const sentIds: string[] = [];
-
-        const quotedMsg = reply_to
-          ? messageProtoStore.get(reply_to)
-          : undefined;
-
-        // Document mode: send as file attachment when text is very long
-        if (docThreshold > 0 && text.length > docThreshold) {
-          const hasMarkdown = /[#*_`~\[\]]/.test(text);
-          const ext = hasMarkdown ? ".md" : ".txt";
-          const docPath = join(INBOX_DIR, `reply-${Date.now()}${ext}`);
-          writeFileSync(docPath, text);
-          const preview = markdownToWhatsApp(
-            text.slice(0, 200) + (text.length > 200 ? "…" : ""),
-          );
-          const opts = quotedMsg ? { quoted: quotedMsg } : undefined;
-          // The preview is the only text message in document mode (the document
-          // itself has no caption to carry mentions), so attach every requested
-          // mention here even when its "@id" text landed beyond the 200-char
-          // cut — the notification comes from the mentions array, not the text.
-          // "all" keeps the explicit member list here, as before this path
-          // learned the everyone-tag: that tag needs a literal "@all" in the
-          // text (see mentionContent), and this text is a 200-char cut.
-          const previewJids = [
-            ...mentionJids.map((m) => m.jid),
-            ...(tagAll && roster
-              ? roster.participants.map((p) => jidNormalizedUser(p.id))
-              : []),
-          ];
-          const previewMentions = previewJids.length
-            ? [...new Set(previewJids)]
-            : undefined;
-          const sent = await sock.sendMessage(
-            chat_id,
-            {
-              ...mentionContent(preview, mentionJids, tagAll, allByList),
-              ...(previewMentions && { mentions: previewMentions }),
-            },
-            opts ?? undefined,
-          );
-          if (sent?.key) {
-            trackSent(sent.key);
-            if (sent.key.id) sentIds.push(sent.key.id);
-          }
-          const docSent = await sock.sendMessage(chat_id, {
-            document: readFileSync(docPath),
-            fileName: `response${ext}`,
-            mimetype:
-              sock instanceof CloudApiSocket
-                ? "text/plain"
-                : hasMarkdown
-                  ? "text/markdown"
-                  : "text/plain",
-          });
-          if (docSent?.key) {
-            trackSent(docSent.key);
-            if (docSent.key.id) sentIds.push(docSent.key.id);
-          }
-          rmSync(docPath, { force: true });
-        } else {
-          const chunks = chunk(text, limit, mode);
-
-          for (let i = 0; i < chunks.length; i++) {
-            const shouldQuote =
-              reply_to != null &&
-              replyMode !== "off" &&
-              (replyMode === "all" || i === 0);
-            const opts =
-              shouldQuote && quotedMsg ? { quoted: quotedMsg } : undefined;
-            const formatted = markdownToWhatsApp(chunks[i]);
-            const sent = await sock.sendMessage(
-              chat_id,
-              mentionContent(formatted, mentionJids, tagAll, allByList),
-              opts ?? undefined,
-            );
-            if (sent?.key) {
-              trackSent(sent.key);
-              if (sent.key.id) sentIds.push(sent.key.id);
-            }
-          }
-        }
-
-        // Files as separate messages
-        for (const f of files) {
-          const content = fileMessage(f, readFileSync(f), PROVIDER);
-          // "recording audio…" while a voice note uploads. Cleared in a
-          // finally: a failed upload must not leave it up until the cap.
-          const voiceNote = "ptt" in content && content.ptt === true;
-          const recordingGen = voiceNote ? typing.set(chat_id, "recording") : 0;
-          let sent: WAMessage | undefined;
-          try {
-            sent = (await sock.sendMessage(chat_id, content)) as
-              WAMessage | undefined;
-          } finally {
-            if (voiceNote) typing.stop(chat_id, true, recordingGen);
-          }
-          if (sent?.key) {
-            trackSent(sent.key);
-            if (sent.key.id) sentIds.push(sent.key.id);
-          }
-        }
-
-        markReplied(chat_id, repliedIds);
-        // Answered: take "typing…" down now rather than at the cap, unless a
-        // newer inbound message restarted it while this was sending.
-        typing.stop(chat_id, false, typingMark);
-
-        // Log the outbound reply for catch_up — full original text once, not per chunk
         const outText =
           text || (files.length ? `(sent ${files.length} file(s))` : "");
-        if (outText) {
+        // Each part goes into repliesInFlight as it goes out, with its own
+        // text: a ✅ on the first part must not quote a question that went
+        // out after it. sentText is the whole reply sent so far.
+        let sentText = "";
+        let filesSent = 0;
+        const noteSent = (id: string, partText: string, sentSoFar: string) => {
+          sentIds.push(id);
+          sentText = sentSoFar || outText;
+          repliesInFlight.add(id, chat_id, partText);
+        };
+        // The reply's one log line, for catch_up and reactions: the full
+        // text once every part is out, or, if a send failed, the parts that
+        // did go out, so a reaction on them is still found.
+        let logged = false;
+        const logReply = async (lineText: string) => {
+          logged = true;
           const outGroupName = chat_id.endsWith("@g.us")
             ? await resolveGroupName(chat_id)
             : undefined;
+          // No await from here to the line being written: a part is always
+          // in repliesInFlight or in the log.
+          const parts = repliesInFlight.take(sentIds);
+          const keepParts =
+            sentIds.length > 1 ||
+            Object.values(parts).some((part) => part.edits?.length);
           persistMessage({
             id: sentIds[0] ?? `out-${Date.now()}`,
             chat_id,
             user: "You",
-            user_id: sock.user?.id ?? "self",
-            text: outText,
+            user_id: sock?.user?.id ?? "self",
+            text: lineText,
             ts: new Date().toISOString(),
             replied: true,
             direction: "out",
             ...(outGroupName && outGroupName !== chat_id
               ? { group_name: outGroupName }
               : {}),
+            ...(keepParts ? { parts } : {}),
           });
+        };
+        try {
+          const quotedMsg = reply_to
+            ? messageProtoStore.get(reply_to)
+            : undefined;
+
+          // Document mode: send as file attachment when text is very long
+          if (docThreshold > 0 && text.length > docThreshold) {
+            const hasMarkdown = /[#*_`~\[\]]/.test(text);
+            const ext = hasMarkdown ? ".md" : ".txt";
+            const docPath = join(INBOX_DIR, `reply-${Date.now()}${ext}`);
+            writeFileSync(docPath, text);
+            const preview = markdownToWhatsApp(
+              text.slice(0, 200) + (text.length > 200 ? "…" : ""),
+            );
+            const opts = quotedMsg ? { quoted: quotedMsg } : undefined;
+            // The preview is the only text message in document mode (the document
+            // itself has no caption to carry mentions), so attach every requested
+            // mention here even when its "@id" text landed beyond the 200-char
+            // cut — the notification comes from the mentions array, not the text.
+            // "all" keeps the explicit member list here, as before this path
+            // learned the everyone-tag: that tag needs a literal "@all" in the
+            // text (see mentionContent), and this text is a 200-char cut.
+            const previewJids = [
+              ...mentionJids.map((m) => m.jid),
+              ...(tagAll && roster
+                ? roster.participants.map((p) => jidNormalizedUser(p.id))
+                : []),
+            ];
+            const previewMentions = previewJids.length
+              ? [...new Set(previewJids)]
+              : undefined;
+            const sent = await sock.sendMessage(
+              chat_id,
+              {
+                ...mentionContent(preview, mentionJids, tagAll, allByList),
+                ...(previewMentions && { mentions: previewMentions }),
+              },
+              opts ?? undefined,
+            );
+            if (sent?.key) {
+              trackSent(sent.key);
+              if (sent.key.id) noteSent(sent.key.id, preview, preview);
+            }
+            const docSent = await sock.sendMessage(chat_id, {
+              document: readFileSync(docPath),
+              fileName: `response${ext}`,
+              mimetype:
+                sock instanceof CloudApiSocket
+                  ? "text/plain"
+                  : hasMarkdown
+                    ? "text/markdown"
+                    : "text/plain",
+            });
+            if (docSent?.key) {
+              trackSent(docSent.key);
+              if (docSent.key.id) noteSent(docSent.key.id, text, text);
+            }
+            rmSync(docPath, { force: true });
+          } else {
+            const chunks = chunk(text, limit, mode);
+            // Where the chunk just sent ends in `text` (chunk() only drops
+            // newlines between chunks), so a part's text so far is exact.
+            let end = 0;
+
+            for (let i = 0; i < chunks.length; i++) {
+              const shouldQuote =
+                reply_to != null &&
+                replyMode !== "off" &&
+                (replyMode === "all" || i === 0);
+              const opts =
+                shouldQuote && quotedMsg ? { quoted: quotedMsg } : undefined;
+              const formatted = markdownToWhatsApp(chunks[i]);
+              const sent = await sock.sendMessage(
+                chat_id,
+                mentionContent(formatted, mentionJids, tagAll, allByList),
+                opts ?? undefined,
+              );
+              end = text.indexOf(chunks[i]!, end) + chunks[i]!.length;
+              if (sent?.key) {
+                trackSent(sent.key);
+                if (sent.key.id)
+                  noteSent(sent.key.id, chunks[i]!, text.slice(0, end));
+              }
+            }
+          }
+
+          // Files as separate messages
+          for (const f of files) {
+            const content = fileMessage(f, readFileSync(f), PROVIDER);
+            // "recording audio…" while a voice note uploads. Cleared in a
+            // finally: a failed upload must not leave it up until the cap.
+            const voiceNote = "ptt" in content && content.ptt === true;
+            const recordingGen = voiceNote
+              ? typing.set(chat_id, "recording")
+              : 0;
+            let sent: WAMessage | undefined;
+            try {
+              sent = (await sock.sendMessage(chat_id, content)) as
+                WAMessage | undefined;
+            } finally {
+              if (voiceNote) typing.stop(chat_id, true, recordingGen);
+            }
+            filesSent++;
+            if (sent?.key) {
+              trackSent(sent.key);
+              if (sent.key.id)
+                noteSent(
+                  sent.key.id,
+                  `(file: ${basename(f)})`,
+                  text || `(sent ${filesSent} file(s))`,
+                );
+            }
+          }
+
+          markReplied(chat_id, repliedIds);
+          // Answered: take "typing…" down now rather than at the cap, unless a
+          // newer inbound message restarted it while this was sending.
+          typing.stop(chat_id, false, typingMark);
+
+          // Log the outbound reply for catch_up — full original text once, not per chunk
+          if (outText) await logReply(outText);
+        } finally {
+          if (!logged && sentIds.length) await logReply(sentText);
+          repliesInFlight.take(sentIds);
         }
 
         const result =
@@ -4225,6 +4311,12 @@ const handleToolCall = async (
           text: args.text as string,
           edit: editKey,
         });
+        persistEdit(
+          args.chat_id as string,
+          args.message_id as string,
+          args.text as string,
+          Date.now(),
+        );
         return {
           content: [{ type: "text", text: `edited (id: ${args.message_id})` }],
         };
@@ -5247,6 +5339,110 @@ async function handlePollVote(
   if (TYPING_LOOP_MS > 0) typing.start(chatJid);
 }
 
+// ─── Reactions on the agent's own messages ──────────────────────────────
+
+// WHATSAPP_REACTIONS=1 only. A reaction is a message of its own (its key is
+// stamped by WhatsApp: the chat it arrived in and who sent it) that points at
+// another message by an id the reactor's client chose. So the reactor goes
+// through the same gate as a poll voter (pollVoteAllowed: gate() with
+// mint=false, mention not required), and the id is only looked up in our own log, or among the parts of a reply still
+// being sent (repliesInFlight): a reaction is delivered when it is on a
+// message the agent sent to this same chat (any part of it: a later text
+// chunk or a photo counts, quoted on its own), and dropped without a trace
+// otherwise. A permission request has no log line, so its reactions stay
+// with handlePermissionReactions alone.
+async function handleReaction(
+  msg: WAMessage,
+  reaction: proto.Message.IReactionMessage,
+  backlog: boolean,
+): Promise<void> {
+  const chatJid = msg.key.remoteJid!;
+  if (chatJid.endsWith("@broadcast") || chatJid.endsWith("@newsletter")) return;
+  // The echo of a reaction this server sent (react tool, ack reaction).
+  if (wasSentByServer(msg.key.id)) return;
+  const targetId = reaction.key?.id;
+  // No emoji is a reaction being removed: nothing to tell the agent.
+  const emoji = reactionEmoji(reaction.text);
+  if (!targetId || !emoji) return;
+  const isGroup = chatJid.endsWith("@g.us");
+  const fromMe = !!msg.key.fromMe;
+  const reactorJid = fromMe
+    ? ownJid
+    : jidNormalizedUser(isGroup ? (msg.key.participant ?? "") : chatJid);
+  if (!reactorJid) return;
+  if (!fromMe) await ensureLidResolved(reactorJid);
+  if (!pollVoteAllowed(chatJid, reactorJid, fromMe)) return;
+  const timestamp = Number(msg.messageTimestamp ?? 0);
+  // The log and repliesInFlight are read together, with no await between:
+  // a part moves from one to the other with none either.
+  let log = "";
+  try {
+    log = readFileSync(MESSAGE_LOG, "utf8");
+  } catch {}
+  const reactedAt = timestamp > 0 ? timestamp * 1000 : Date.now();
+  const inFlight = repliesInFlight.get(targetId, chatJid);
+  const target = inFlight
+    ? quotePart(inFlight, reactedAt)
+    : reactedOwnMessage(log, targetId, chatJid, contactKey, reactedAt);
+  if (target === undefined) return;
+  // A replayed reaction (same message id) was already delivered.
+  if (msg.key.id && logContainsId(log, msg.key.id)) return;
+
+  const reactorName = fromMe
+    ? ownerDisplayName()
+    : displaySenderName(msg.pushName, reactorJid);
+  const text = neutralizeChannelTag(reactionText(reactorName, emoji, target));
+  const ts = new Date(
+    timestamp > 0 ? timestamp * 1000 : Date.now(),
+  ).toISOString();
+  const groupName = isGroup ? await resolveGroupName(chatJid) : undefined;
+  const messageId = msg.key.id ?? `reaction-${Date.now()}`;
+  // Logged like any inbound message, so catch_up and unreplied show it and a
+  // backlog reaction (made while the server was offline) is not lost.
+  persistMessage({
+    id: messageId,
+    chat_id: chatJid,
+    user: reactorName,
+    user_id: reactorJid,
+    text,
+    ts,
+    replied: false,
+    direction: "in",
+    ...(groupName && groupName !== chatJid ? { group_name: groupName } : {}),
+  });
+  if (backlog) return;
+  const notifyParams = {
+    content: text,
+    meta: {
+      chat_id: chatJid,
+      message_id: messageId,
+      user: reactorName,
+      user_id: reactorJid,
+      ts,
+      reaction: emoji,
+      reaction_to: targetId,
+      ...(ACCOUNT_NAME ? { account: ACCOUNT_NAME } : {}),
+      ...(isGroup
+        ? {
+            chat_type: "group",
+            group_name: groupName,
+            group_config_path: groupConfigPath(chatJid),
+            group_memory_path: groupMemoryPath(chatJid),
+          }
+        : {}),
+    },
+  };
+  mcp
+    .notification({
+      method: "notifications/claude/channel",
+      params: notifyParams,
+    })
+    .catch((err) => {
+      logDiag(`${LOG_PREFIX}: failed to deliver reaction to Claude: ${err}\n`);
+    });
+  broadcastToSecondaries("notifications/claude/channel", notifyParams);
+}
+
 async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   if (!msg.message) return;
   if (!msg.key.remoteJid) return;
@@ -5256,9 +5452,35 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // was dropped as empty, after the ack reaction had already gone out.
   const pollUpdate = normalizeMessageContent(msg.message)?.pollUpdateMessage;
   if (pollUpdate) return handlePollVote(msg, pollUpdate, backlog);
+  // Off (the default), a reaction takes the route below exactly as before
+  // and is dropped there as empty.
+  const reaction = REACTIONS
+    ? normalizeMessageContent(msg.message)?.reactionMessage
+    : undefined;
+  if (reaction) return handleReaction(msg, reaction, backlog);
   // fromMe: our own echo, or the owner typing on their phone.
   if (msg.key.fromMe) {
     if (wasSentByServer(msg.key.id)) return;
+    // The owner editing on their phone. Only the sender can edit a message,
+    // so an edit of one of the agent's messages always arrives here. It
+    // carries no text of its own (logOwnerHandReply would drop it as empty),
+    // so it is only recorded on the edited reply's line, for reactions.
+    const protocol = normalizeMessageContent(msg.message)?.protocolMessage;
+    if (protocol?.type === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
+      const editedId = protocol.key?.id;
+      const at =
+        Number(protocol.timestampMs ?? 0) ||
+        Number(msg.messageTimestamp ?? 0) * 1000 ||
+        Date.now();
+      if (editedId)
+        persistEdit(
+          msg.key.remoteJid,
+          editedId,
+          extractText(normalizeMessageContent(protocol.editedMessage)),
+          at,
+        );
+      return;
+    }
     // Before the hand-reply path claims it. When the owner IS the linked
     // account the permission request lands in their note-to-self, so their
     // typed "yes <id>" arrives here rather than on the inbound route and was
@@ -5928,8 +6150,11 @@ async function connectCloudApi(): Promise<void> {
       if (message.key.id && messageAlreadyLogged(message.key.id)) return;
       await handleMessage(message, isOfflineBacklog(message));
     },
-    onReaction: async (reaction) => {
+    onReaction: async (reaction, message) => {
       await handlePermissionReactions([reaction]);
+      // The webhook entry carries Meta's timestamp, so a reaction re-delivered
+      // from while we were offline is backlog like any other message.
+      if (REACTIONS) await handleMessage(message, isOfflineBacklog(message));
     },
     onStatus: (status) => {
       // Cloud accepts a send with 200 + id and reports the failure later

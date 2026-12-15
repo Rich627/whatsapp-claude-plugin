@@ -81,7 +81,9 @@ export interface CloudStatus {
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 interface CloudApiOptions {
   onMessage: (message: WAMessage) => Promise<void>;
-  onReaction?: (reaction: CloudReaction) => Promise<void>;
+  /** `message` is the reaction as an ordinary inbound message (own key,
+   *  Meta's timestamp, a reactionMessage), for a caller that also routes it. */
+  onReaction?: (reaction: CloudReaction, message: WAMessage) => Promise<void>;
   onError?: (safeMessage: string) => void;
   onStatus?: (status: CloudStatus) => void | Promise<void>;
   fetch?: Fetch;
@@ -417,7 +419,7 @@ export class CloudApiSocket {
         const entry = this.queue.shift()!;
         try {
           if (entry.reaction && this.options.onReaction)
-            await this.options.onReaction(entry.reaction);
+            await this.options.onReaction(entry.reaction, entry.message);
           else await this.options.onMessage(entry.message);
         } catch {
           try {
