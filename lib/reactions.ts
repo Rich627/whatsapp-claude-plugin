@@ -40,7 +40,7 @@ const EDIT_AMBIGUOUS_MS = 5_000;
 /** What a reaction was put on: the text to quote, and how it relates to an
  *  edit of that message. "edited" means the reaction came after the edit and
  *  `text` is the edited text; "before-edit" means it came before and `text`
- *  is the reply as sent; "around-edit" means it was too close to tell. */
+ *  is the part as sent; "around-edit" means it was too close to tell. */
 export interface ReactedMessage {
   text: string;
   edit?: "edited" | "before-edit" | "around-edit";
@@ -49,29 +49,58 @@ export interface ReactedMessage {
 type LogEntry = Record<string, unknown>;
 type Edit = { text: string; at: number };
 
-/** The recorded edits of `messageId` on its line, oldest first. */
-function editsOf(entry: LogEntry, messageId: string): Edit[] {
-  const list = (entry.edits as Record<string, unknown> | null | undefined)?.[
-    messageId
-  ];
-  // A lone object: a line written when only the latest edit was kept.
-  const all = Array.isArray(list) ? list : list ? [list] : [];
-  return all
-    .filter(
-      (edit): edit is Edit =>
-        typeof edit?.text === "string" && typeof edit?.at === "number",
-    )
-    .sort((a, b) => a.at - b.at);
+/** One WhatsApp message of a reply (a text chunk, a file): its own text,
+ *  which is what a reaction on it is about, and its edits, oldest first. A
+ *  reply's log line keeps these by message id in `parts` once it has more
+ *  than one part or an edit; a line without them is one part, its `text`. */
+export interface Part {
+  text: string;
+  edits?: Edit[];
+}
+
+/** `part` with the edit `text` made at `at` (ms) in time order: an edit
+ *  replayed late (from a backlog) lands before any newer one, and one
+ *  already recorded at that time is replaced, not repeated. */
+function withEdit(part: Part, text: string, at: number): Part {
+  const edits = (part.edits ?? []).filter((edit) => edit.at !== at);
+  edits.push({ text, at });
+  edits.sort((a, b) => a.at - b.at);
+  return { ...part, edits };
+}
+
+/** Part `messageId` of a log line, or undefined when it has none. */
+function partOf(entry: LogEntry, messageId: string): Part | undefined {
+  const parts = entry.parts as Record<string, Part> | null | undefined;
+  if (
+    parts &&
+    typeof parts === "object" &&
+    Object.hasOwn(parts, messageId) &&
+    typeof parts[messageId]?.text === "string"
+  ) {
+    const { text, edits } = parts[messageId];
+    return {
+      text,
+      edits: (Array.isArray(edits) ? edits : [])
+        .filter(
+          (edit): edit is Edit =>
+            typeof edit?.text === "string" && typeof edit?.at === "number",
+        )
+        .sort((a, b) => a.at - b.at),
+    };
+  }
+  return entry.id === messageId && typeof entry.text === "string"
+    ? { text: entry.text }
+    : undefined;
 }
 
 /** The agent-sent line for `messageId` in this chat (any part of a reply),
- *  and its index in `lines`; undefined when there is none. */
+ *  its index in `lines` and that part; undefined when there is none. */
 function findOwnLine(
   lines: string[],
   messageId: string,
   chatId: string,
   key: (jid: string) => string,
-): { index: number; entry: LogEntry } | undefined {
+): { index: number; entry: LogEntry; part: Part } | undefined {
   if (!messageId || !chatId) return undefined;
   // Cheap filter before parsing; the parsed fields below are what decide.
   const quoted = JSON.stringify(messageId);
@@ -80,50 +109,25 @@ function findOwnLine(
     if (!line.includes(quoted)) continue;
     try {
       const entry = JSON.parse(line) as LogEntry;
-      const isPart =
-        Array.isArray(entry.part_ids) && entry.part_ids.includes(messageId);
+      const part = partOf(entry, messageId);
       if (
-        (entry.id === messageId || isPart) &&
+        part &&
         entry.direction === "out" &&
         entry.by !== "owner" &&
         typeof entry.chat_id === "string" &&
-        typeof entry.text === "string" &&
         key(entry.chat_id) === key(chatId)
       )
-        return { index, entry };
+        return { index, entry, part };
     } catch {}
   }
   return undefined;
 }
 
-/**
- * The message a reaction points at, when it is one the agent sent to this
- * same chat; undefined otherwise. The reacted-to id is whatever the reactor's
- * client put in the stanza, so it is only ever a lookup into our own log:
- * only an agent-sent line (not an inbound message, not one the owner typed by
- * hand) whose chat is the chat the reaction arrived in. A reply sent as
- * several WhatsApp messages (text chunks, each photo) has one line, under its
- * first id with the rest in `part_ids`, so a reaction on any part finds it.
- * `key` maps a jid to its comparable form (server.ts's contactKey), since one
- * chat is known as a phone jid and as an @lid.
- *
- * An edited message (recordEdit) is quoted as it stood at `reactedAt` (ms):
- * the last edit before then, or the text as sent if there was none. Only the
- * part edited is affected: a reaction on another part of the same reply is
- * quoted as usual.
- */
-export function reactedOwnMessage(
-  logText: string,
-  messageId: string,
-  chatId: string,
-  key: (jid: string) => string,
-  reactedAt = Number.POSITIVE_INFINITY,
-): ReactedMessage | undefined {
-  const found = findOwnLine(logText.split("\n"), messageId, chatId, key);
-  if (!found) return undefined;
-  const sent = found.entry.text as string;
-  const edits = editsOf(found.entry, messageId);
-  if (!edits.length) return { text: sent };
+/** What a reaction made at `reactedAt` (ms) on `part` was put on: the part
+ *  as it stood then, the last edit before then or its text as sent. */
+export function quotePart(part: Part, reactedAt: number): ReactedMessage {
+  const edits = part.edits ?? [];
+  if (!edits.length) return { text: part.text };
   // Too close to an edit to tell which side the reaction was on: quote the
   // newer version, flagged.
   if (edits.some((edit) => Math.abs(reactedAt - edit.at) <= EDIT_AMBIGUOUS_MS))
@@ -136,15 +140,40 @@ export function reactedOwnMessage(
   const shown = edits.filter((edit) => edit.at < reactedAt).at(-1);
   return shown
     ? { text: shown.text, edit: "edited" }
-    : { text: sent, edit: "before-edit" };
+    : { text: part.text, edit: "before-edit" };
 }
 
 /**
- * `logText` with an edit of `messageId` (`at`: ms) added to the edits kept on
- * the agent-sent line it belongs to, in time order: an edit replayed late
- * (from a backlog) lands before any newer one, and one already recorded at
- * that time is replaced, not repeated. Undefined when no such line is in the
- * log. The line keeps the text as sent, which is what catch_up shows.
+ * The message a reaction points at, when it is one the agent sent to this
+ * same chat; undefined otherwise. The reacted-to id is whatever the reactor's
+ * client put in the stanza, so it is only ever a lookup into our own log:
+ * only an agent-sent line (not an inbound message, not one the owner typed by
+ * hand) whose chat is the chat the reaction arrived in. A reply sent as
+ * several WhatsApp messages (text chunks, each photo) has one line, with
+ * each part under its own id in `parts`, and a reaction quotes the part it
+ * was put on: what the reactor saw, not the parts sent after it.
+ * `key` maps a jid to its comparable form (server.ts's contactKey), since one
+ * chat is known as a phone jid and as an @lid.
+ *
+ * An edited part (recordEdit) is quoted as it stood at `reactedAt` (ms):
+ * see quotePart.
+ */
+export function reactedOwnMessage(
+  logText: string,
+  messageId: string,
+  chatId: string,
+  key: (jid: string) => string,
+  reactedAt = Number.POSITIVE_INFINITY,
+): ReactedMessage | undefined {
+  const found = findOwnLine(logText.split("\n"), messageId, chatId, key);
+  return found && quotePart(found.part, reactedAt);
+}
+
+/**
+ * `logText` with an edit of `messageId` (`at`: ms) added to its part on the
+ * agent-sent line it belongs to (see withEdit). Undefined when no such line
+ * is in the log. The line keeps the text as sent, which is what catch_up
+ * shows.
  */
 export function recordEdit(
   logText: string,
@@ -157,17 +186,57 @@ export function recordEdit(
   const lines = logText.split("\n");
   const found = findOwnLine(lines, messageId, chatId, key);
   if (!found) return undefined;
-  const versions = editsOf(found.entry, messageId).filter(
-    (edit) => edit.at !== at,
-  );
-  versions.push({ text, at });
-  versions.sort((a, b) => a.at - b.at);
-  const edits = {
-    ...(found.entry.edits as object | undefined),
-    [messageId]: versions,
+  const parts = {
+    ...(found.entry.parts as object | undefined),
+    [messageId]: withEdit(found.part, text, at),
   };
-  lines[found.index] = JSON.stringify({ ...found.entry, edits });
+  lines[found.index] = JSON.stringify({ ...found.entry, parts });
   return lines.join("\n");
+}
+
+/**
+ * The parts of replies still being sent. A reply logs its one line only
+ * after its last part has gone out (or a send failed), and a reaction or an
+ * edit can reach a part before that (a long text in chunks, a photo
+ * uploading). A part is here from its send until take() hands it to the
+ * reply's line, so it is always in one of the two.
+ */
+export class RepliesInFlight {
+  readonly #parts = new Map<string, { chatId: string; part: Part }>();
+  constructor(private readonly key: (jid: string) => string) {}
+
+  /** Part `id` of a reply to `chatId` has gone out, saying `text`. */
+  add(id: string, chatId: string, text: string): void {
+    this.#parts.set(id, { chatId, part: { text } });
+  }
+
+  /** Part `id`, when it is still sending in this chat. */
+  get(id: string, chatId: string): Part | undefined {
+    const found = this.#parts.get(id);
+    return found && this.key(found.chatId) === this.key(chatId)
+      ? found.part
+      : undefined;
+  }
+
+  /** Records an edit of part `id` (see withEdit); false when it is not one
+   *  still sending in this chat. */
+  edit(id: string, chatId: string, text: string, at: number): boolean {
+    const part = this.get(id, chatId);
+    if (!part) return false;
+    this.#parts.get(id)!.part = withEdit(part, text, at);
+    return true;
+  }
+
+  /** Stops tracking these parts, returning them by id for the reply's line. */
+  take(ids: string[]): Record<string, Part> {
+    const parts: Record<string, Part> = {};
+    for (const id of ids) {
+      const found = this.#parts.get(id);
+      if (found) parts[id] = found.part;
+      this.#parts.delete(id);
+    }
+    return parts;
+  }
 }
 
 const EDIT_WORDS = {

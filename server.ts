@@ -98,11 +98,14 @@ import {
   readReceiptsEnabled,
 } from "./lib/read-receipts";
 import {
+  quotePart,
   reactedOwnMessage,
   reactionEmoji,
   reactionsEnabled,
   reactionText,
   recordEdit,
+  RepliesInFlight,
+  type Part,
 } from "./lib/reactions";
 import {
   parseTypingMaxMinutes,
@@ -2497,27 +2500,21 @@ interface MessageLogEntry {
   attachment_kind?: string;
   group_name?: string;
   /** A reply sent as several WhatsApp messages (text chunks, each file) is
-   *  logged once, under its first id; these are the ids of the other parts,
-   *  so a reaction on any of them is still found (lib/reactions.ts). */
-  part_ids?: string[];
-  /** WHATSAPP_REACTIONS=1 only: every edit of each part of this reply that
-   *  was edited (edit_message, or the owner on their phone), by message id,
-   *  oldest first, so a reaction quotes the version it was put on. `text`
-   *  stays as sent (lib/reactions.ts). */
-  edits?: Record<string, { text: string; at: number }[]>;
+   *  logged once, under its first id; this has every part by its message id,
+   *  with its own text and, WHATSAPP_REACTIONS=1 only, its edits
+   *  (edit_message, or the owner on their phone), so a reaction quotes the
+   *  part it was put on as it stood then. Also on a one-part reply once it is
+   *  edited. `text` stays the whole reply as sent (lib/reactions.ts). */
+  parts?: Record<string, Part>;
 }
 
-// The parts of a reply still being sent, by message id. reply logs its one
-// line only after the last part has gone out, and a reaction on the first
-// part can arrive before that (a long text in chunks, a photo uploading);
-// handleReaction looks here as well as in the log so it is not lost. Entries
-// live from the part's send until the reply's line is written, which a failed
-// later send does too, with the parts that did go out.
-const repliesInFlight = new Map<string, { chat_id: string; text: string }>();
+// The parts of replies still being sent: handleReaction and persistEdit look
+// here as well as in the log (lib/reactions.ts).
+const repliesInFlight = new RepliesInFlight((jid) => contactKey(jid));
 
 /** Records an edit of an agent-sent message on its log line (see
- *  MessageLogEntry.edits); nothing for any other message, or with
- *  reactions off. */
+ *  MessageLogEntry.parts), or on its part still sending; nothing for any
+ *  other message, or with reactions off. */
 function persistEdit(
   chatId: string,
   messageId: string,
@@ -2525,6 +2522,8 @@ function persistEdit(
   at: number,
 ): void {
   if (!REACTIONS) return;
+  // A part still sending: the edit goes onto the reply's line with it.
+  if (repliesInFlight.edit(messageId, chatId, text, at)) return;
   try {
     if (!existsSync(MESSAGE_LOG)) return;
     const updated = recordEdit(
@@ -3983,15 +3982,15 @@ const handleToolCall = async (
         const sentIds: string[] = [];
         const outText =
           text || (files.length ? `(sent ${files.length} file(s))` : "");
-        // Each part goes into repliesInFlight as it goes out, all sharing one
-        // entry whose text is what has been sent so far: a ✅ on the first
-        // part must not quote a question still waiting to go out.
-        const inFlight = { chat_id, text: "" };
+        // Each part goes into repliesInFlight as it goes out, with its own
+        // text: a ✅ on the first part must not quote a question that went
+        // out after it. sentText is the whole reply sent so far.
+        let sentText = "";
         let filesSent = 0;
-        const noteSent = (id: string, sentSoFar: string) => {
+        const noteSent = (id: string, partText: string, sentSoFar: string) => {
           sentIds.push(id);
-          inFlight.text = sentSoFar || outText;
-          repliesInFlight.set(id, inFlight);
+          sentText = sentSoFar || outText;
+          repliesInFlight.add(id, chat_id, partText);
         };
         // The reply's one log line, for catch_up and reactions: the full
         // text once every part is out, or, if a send failed, the parts that
@@ -4002,6 +4001,12 @@ const handleToolCall = async (
           const outGroupName = chat_id.endsWith("@g.us")
             ? await resolveGroupName(chat_id)
             : undefined;
+          // No await from here to the line being written: a part is always
+          // in repliesInFlight or in the log.
+          const parts = repliesInFlight.take(sentIds);
+          const keepParts =
+            sentIds.length > 1 ||
+            Object.values(parts).some((part) => part.edits?.length);
           persistMessage({
             id: sentIds[0] ?? `out-${Date.now()}`,
             chat_id,
@@ -4014,7 +4019,7 @@ const handleToolCall = async (
             ...(outGroupName && outGroupName !== chat_id
               ? { group_name: outGroupName }
               : {}),
-            ...(sentIds.length > 1 ? { part_ids: sentIds.slice(1) } : {}),
+            ...(keepParts ? { parts } : {}),
           });
         };
         try {
@@ -4058,7 +4063,7 @@ const handleToolCall = async (
             );
             if (sent?.key) {
               trackSent(sent.key);
-              if (sent.key.id) noteSent(sent.key.id, preview);
+              if (sent.key.id) noteSent(sent.key.id, preview, preview);
             }
             const docSent = await sock.sendMessage(chat_id, {
               document: readFileSync(docPath),
@@ -4072,7 +4077,7 @@ const handleToolCall = async (
             });
             if (docSent?.key) {
               trackSent(docSent.key);
-              if (docSent.key.id) noteSent(docSent.key.id, text);
+              if (docSent.key.id) noteSent(docSent.key.id, text, text);
             }
             rmSync(docPath, { force: true });
           } else {
@@ -4097,7 +4102,8 @@ const handleToolCall = async (
               end = text.indexOf(chunks[i]!, end) + chunks[i]!.length;
               if (sent?.key) {
                 trackSent(sent.key);
-                if (sent.key.id) noteSent(sent.key.id, text.slice(0, end));
+                if (sent.key.id)
+                  noteSent(sent.key.id, chunks[i]!, text.slice(0, end));
               }
             }
           }
@@ -4122,7 +4128,11 @@ const handleToolCall = async (
             if (sent?.key) {
               trackSent(sent.key);
               if (sent.key.id)
-                noteSent(sent.key.id, text || `(sent ${filesSent} file(s))`);
+                noteSent(
+                  sent.key.id,
+                  `(file: ${basename(f)})`,
+                  text || `(sent ${filesSent} file(s))`,
+                );
             }
           }
 
@@ -4134,8 +4144,8 @@ const handleToolCall = async (
           // Log the outbound reply for catch_up — full original text once, not per chunk
           if (outText) await logReply(outText);
         } finally {
-          if (!logged && sentIds.length) await logReply(inFlight.text);
-          for (const id of sentIds) repliesInFlight.delete(id);
+          if (!logged && sentIds.length) await logReply(sentText);
+          repliesInFlight.take(sentIds);
         }
 
         const result =
@@ -5338,9 +5348,9 @@ async function handlePollVote(
 // mint=false, mention not required), and the id is only looked up in our own log, or among the parts of a reply still
 // being sent (repliesInFlight): a reaction is delivered when it is on a
 // message the agent sent to this same chat (any part of it: a later text
-// chunk or a photo counts), and dropped without a trace otherwise. A
-// permission request has no log line, so its reactions stay with
-// handlePermissionReactions alone.
+// chunk or a photo counts, quoted on its own), and dropped without a trace
+// otherwise. A permission request has no log line, so its reactions stay
+// with handlePermissionReactions alone.
 async function handleReaction(
   msg: WAMessage,
   reaction: proto.Message.IReactionMessage,
@@ -5364,23 +5374,16 @@ async function handleReaction(
   if (!pollVoteAllowed(chatJid, reactorJid, fromMe)) return;
   const timestamp = Number(msg.messageTimestamp ?? 0);
   // The log and repliesInFlight are read together, with no await between:
-  // reply writes its line before it clears its parts from repliesInFlight,
-  // so a part is always in one or both.
+  // a part moves from one to the other with none either.
   let log = "";
   try {
     log = readFileSync(MESSAGE_LOG, "utf8");
   } catch {}
-  const inFlight = repliesInFlight.get(targetId);
-  const target =
-    inFlight && contactKey(inFlight.chat_id) === contactKey(chatJid)
-      ? { text: inFlight.text }
-      : reactedOwnMessage(
-          log,
-          targetId,
-          chatJid,
-          contactKey,
-          timestamp > 0 ? timestamp * 1000 : Date.now(),
-        );
+  const reactedAt = timestamp > 0 ? timestamp * 1000 : Date.now();
+  const inFlight = repliesInFlight.get(targetId, chatJid);
+  const target = inFlight
+    ? quotePart(inFlight, reactedAt)
+    : reactedOwnMessage(log, targetId, chatJid, contactKey, reactedAt);
   if (target === undefined) return;
   // A replayed reaction (same message id) was already delivered.
   if (msg.key.id && logContainsId(log, msg.key.id)) return;

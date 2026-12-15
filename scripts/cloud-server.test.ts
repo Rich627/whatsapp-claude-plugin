@@ -719,7 +719,7 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
 
     // A reply split into several messages is logged once, under its first
     // id; a reaction on a later part (a chunk here, a photo in practice) is
-    // still a reaction on that reply.
+    // still a reaction on that reply, quoting the part it was put on.
     writeFileSync(
       server.accessPath,
       JSON.stringify({ ...access, textChunkLimit: 10 }),
@@ -727,7 +727,7 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
     const before = server.graphSends().length;
     await server.tool("reply", {
       chat_id: owner,
-      text: "0123456789 Second part?",
+      text: "0123456789 Book it?",
     });
     const parts = server.graphSends().length - before;
     expect(parts).toBeGreaterThan(1);
@@ -744,8 +744,7 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
         (entry) => entry.params?.meta?.message_id === "part-reaction",
       ).params,
     ).toMatchObject({
-      content:
-        '[Reaction] 886900000001 reacted 👍 to your message: "0123456789 Second part?"',
+      content: '[Reaction] 886900000001 reacted 👍 to your message: "Book it?"',
       meta: { reaction_to: `sent-${before + parts}` },
     });
 
@@ -835,6 +834,53 @@ test("Cloud delivers a reaction on a reply's first part while later parts are st
     expect(
       server.loggedLines().filter((line) => line.id === "sent-1"),
     ).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+// Review: a reaction made while only the first part had gone out, but whose
+// webhook arrives after the rest is sent, quoted the whole reply.
+test("Cloud quotes only the reacted part when the reaction arrives after the reply is sent", async () => {
+  const server = await startCloudServer(
+    {
+      dmPolicy: "allowlist",
+      allowFrom: [owner],
+      owner,
+      ownerExplicit: true,
+      groups: {},
+      pending: {},
+      textChunkLimit: 10,
+    },
+    { env: { WHATSAPP_REACTIONS: "1" } },
+  );
+  try {
+    writeFileSync(server.holdPath, "1");
+    const sending = server.tool("reply", {
+      chat_id: owner,
+      text: "Good news! Book it?",
+    });
+    await until(() => server.graphSends().length === 1);
+    // The reaction is made now, while only "Good news!" has gone out...
+    const reactedAt = Math.floor(Date.now() / 1000);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    rmSync(server.holdPath);
+    await sending;
+    expect(server.graphSends().length).toBeGreaterThan(1);
+    // ...and its webhook arrives once the question has gone out too.
+    await server.deliver(
+      "886900000001",
+      "delayed-reaction",
+      "✅",
+      "sent-1",
+      reactedAt,
+    );
+    await until(() => server.notified("delayed-reaction"));
+    expect(
+      server.notifications.find(
+        (entry) => entry.params?.meta?.message_id === "delayed-reaction",
+      ).params.content,
+    ).toBe('[Reaction] 886900000001 reacted ✅ to your message: "Good news!"');
   } finally {
     await server.close();
   }

@@ -5,6 +5,7 @@ import {
   reactionsEnabled,
   reactionText,
   recordEdit,
+  RepliesInFlight,
 } from "./reactions";
 
 describe("reactionsEnabled", () => {
@@ -92,10 +93,17 @@ describe("reactedOwnMessage", () => {
     });
   });
 
-  test("finds a reply by any of its parts (later chunks, photos)", () => {
-    const reply = { ...sent, part_ids: ["PHOTO1", "PHOTO2"] };
+  test("finds a reply by any of its parts, quoting that part", () => {
+    const reply = {
+      ...sent,
+      parts: {
+        OUT1: { text: "Shall I book it?" },
+        PHOTO1: { text: "(file: a.jpg)" },
+        PHOTO2: { text: "(file: b.jpg)" },
+      },
+    };
     expect(reactedOwnMessage(line(reply), "PHOTO2", chat, same)).toEqual({
-      text: "Shall I book it?",
+      text: "(file: b.jpg)",
     });
     expect(reactedOwnMessage(line(reply), "OUT1", chat, same)).toEqual({
       text: "Shall I book it?",
@@ -110,12 +118,14 @@ describe("reactedOwnMessage", () => {
     ).toBeUndefined();
   });
 
-  test("a part id only counts on an agent-sent line with a real list", () => {
-    const inbound = { ...sent, direction: "in", part_ids: ["PHOTO1"] };
-    const hand = { ...sent, by: "owner", part_ids: ["PHOTO1"] };
-    const notList = { ...sent, part_ids: "PHOTO1" };
+  test("a part id only counts on an agent-sent line with a real part", () => {
+    const parts = { PHOTO1: { text: "(file: a.jpg)" } };
+    const inbound = { ...sent, direction: "in", parts };
+    const hand = { ...sent, by: "owner", parts };
+    const notPart = { ...sent, parts: { PHOTO1: "x" } };
+    const notMap = { ...sent, parts: "PHOTO1" };
     const elsewhere = { ...sent, user: "PHOTO1", group_name: "PHOTO1" };
-    for (const entry of [inbound, hand, notList, elsewhere])
+    for (const entry of [inbound, hand, notPart, notMap, elsewhere])
       expect(
         reactedOwnMessage(line(entry), "PHOTO1", chat, same),
       ).toBeUndefined();
@@ -201,7 +211,7 @@ describe("edits", () => {
     ts: "2026-01-01T00:00:00.000Z",
     replied: true,
     direction: "out",
-    part_ids: ["P2"],
+    parts: { OUT1: { text: "Book it for £50?" }, P2: { text: "Details" } },
   };
   const editedAt = Date.parse("2026-01-01T00:10:00Z");
   const log = recordEdit(
@@ -242,9 +252,7 @@ describe("edits", () => {
   });
 
   test("a reaction on another, unedited part of the reply is not flagged", () => {
-    expect(reacted("P2", editedAt + 60_000)).toEqual({
-      text: "Book it for £50?",
-    });
+    expect(reacted("P2", editedAt + 60_000)).toEqual({ text: "Details" });
   });
 
   // £50 → £80 → £90: every version is kept, so a reaction made while £80
@@ -264,11 +272,15 @@ describe("edits", () => {
     expect(twice).toStartWith('{"id":"OUT1",');
     expect(JSON.parse(twice)).toMatchObject({
       text: "Book it for £50?",
-      edits: {
-        OUT1: [
-          { text: "Book it for £80?", at: editedAt },
-          { text: "Book it for £90?", at: secondAt },
-        ],
+      parts: {
+        OUT1: {
+          text: "Book it for £50?",
+          edits: [
+            { text: "Book it for £80?", at: editedAt },
+            { text: "Book it for £90?", at: secondAt },
+          ],
+        },
+        P2: { text: "Details" },
       },
     });
   });
@@ -312,7 +324,7 @@ describe("edits", () => {
       "£80?",
       editedAt,
     )!;
-    expect(JSON.parse(reordered).edits.OUT1).toEqual([
+    expect(JSON.parse(reordered).parts.OUT1.edits).toEqual([
       { text: "£80?", at: editedAt },
       { text: "£90?", at: secondAt },
     ]);
@@ -342,7 +354,7 @@ describe("edits", () => {
   });
 
   test("recording leaves the other lines alone", () => {
-    const other = JSON.stringify({ ...sent, id: "OTHER", part_ids: [] });
+    const other = JSON.stringify({ ...sent, id: "OTHER", parts: {} });
     const lines = recordEdit(
       [other, JSON.stringify(sent), ""].join("\n"),
       "OUT1",
@@ -356,20 +368,84 @@ describe("edits", () => {
     expect(lines[2]).toBe("");
   });
 
-  test("a line keeping only the latest edit, as an object, is still read", () => {
-    const single = JSON.stringify({
-      ...sent,
-      edits: { OUT1: { text: "Book it for £80?", at: editedAt } },
+  test("a one-part reply keeps its edits in parts once edited", () => {
+    const { parts: _none, ...single } = sent;
+    const edited = recordEdit(
+      JSON.stringify(single),
+      "OUT1",
+      chat,
+      same,
+      "Book it for £80?",
+      editedAt,
+    )!;
+    expect(JSON.parse(edited).parts).toEqual({
+      OUT1: {
+        text: "Book it for £50?",
+        edits: [{ text: "Book it for £80?", at: editedAt }],
+      },
     });
     expect(
-      reactedOwnMessage(single, "OUT1", chat, same, editedAt + 60_000),
+      reactedOwnMessage(edited, "OUT1", chat, same, editedAt + 60_000),
     ).toEqual({ text: "Book it for £80?", edit: "edited" });
   });
 
   test("a damaged edit entry is ignored", () => {
-    const damaged = JSON.stringify({ ...sent, edits: { OUT1: { text: 7 } } });
+    const damaged = JSON.stringify({
+      ...sent,
+      parts: { OUT1: { text: "Book it for £50?", edits: [{ text: 7 }] } },
+    });
     expect(reactedOwnMessage(damaged, "OUT1", chat, same)).toEqual({
       text: "Book it for £50?",
+    });
+  });
+});
+
+describe("RepliesInFlight", () => {
+  const chat = "15551230001@s.whatsapp.net";
+  const lid = "99990001@lid";
+  const key = (jid: string) => (jid === lid ? chat : jid);
+
+  test("a part still sending is found in its chat only, with its own text", () => {
+    const inFlight = new RepliesInFlight(key);
+    inFlight.add("P1", chat, "Good news!");
+    expect(inFlight.get("P1", lid)).toEqual({ text: "Good news!" });
+    expect(inFlight.get("P1", "x@s.whatsapp.net")).toBeUndefined();
+    expect(inFlight.get("P2", chat)).toBeUndefined();
+  });
+
+  // Review: a fromMe edit of the first part while the second was held was
+  // lost, because the reply had no log line yet to record it on.
+  test("an edit made while the reply is sending reaches its log line", () => {
+    const inFlight = new RepliesInFlight(key);
+    const editedAt = Date.parse("2026-01-01T00:10:00Z");
+    inFlight.add("P1", chat, "Book it?");
+    expect(inFlight.edit("P1", chat, "Cancel it?", editedAt)).toBe(true);
+    expect(inFlight.edit("P1", "x@s.whatsapp.net", "x", editedAt)).toBe(false);
+    expect(inFlight.edit("NOPE", chat, "x", editedAt)).toBe(false);
+    inFlight.add("P2", chat, "Details");
+    const parts = inFlight.take(["P1", "P2"]);
+    expect(inFlight.get("P1", chat)).toBeUndefined();
+    const log = JSON.stringify({
+      id: "P1",
+      chat_id: chat,
+      text: "Book it? Details",
+      direction: "out",
+      parts,
+    });
+    expect(reactedOwnMessage(log, "P1", chat, key, editedAt + 60_000)).toEqual({
+      text: "Cancel it?",
+      edit: "edited",
+    });
+    expect(reactedOwnMessage(log, "P1", chat, key, editedAt - 60_000)).toEqual({
+      text: "Book it?",
+      edit: "before-edit",
+    });
+    expect(reactedOwnMessage(log, "P1", chat, key, editedAt)).toEqual({
+      text: "Cancel it?",
+      edit: "around-edit",
+    });
+    expect(reactedOwnMessage(log, "P2", chat, key)).toEqual({
+      text: "Details",
     });
   });
 });
