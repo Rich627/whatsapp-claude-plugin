@@ -2499,6 +2499,8 @@ interface MessageLogEntry {
   image_path?: string;
   attachment_kind?: string;
   group_name?: string;
+  /** Only "single" permits quoting text directly when parts is absent. */
+  reactionSource?: "single" | "parts";
   /** A reply sent as several WhatsApp messages (text chunks, each file) is
    *  logged once, under its first id; this has every part by its message id,
    *  with its own text and, WHATSAPP_REACTIONS=1 only, its edits
@@ -3846,6 +3848,7 @@ const handleToolCall = async (
           ts: new Date().toISOString(),
           replied: true,
           direction: "out",
+          reactionSource: "single",
         });
         // A template IS the answer to an expired-window customer; without
         // this the chat stays in unreplied/catch_up like `reply` would not.
@@ -4005,8 +4008,9 @@ const handleToolCall = async (
           // in repliesInFlight or in the log.
           const parts = repliesInFlight.take(sentIds);
           const keepParts =
-            sentIds.length > 1 ||
-            Object.values(parts).some((part) => part.edits?.length);
+            sentIds.length !== 1 ||
+            parts[sentIds[0]!]?.text !== lineText ||
+            !!parts[sentIds[0]!]?.edits?.length;
           persistMessage({
             id: sentIds[0] ?? `out-${Date.now()}`,
             chat_id,
@@ -4016,6 +4020,7 @@ const handleToolCall = async (
             ts: new Date().toISOString(),
             replied: true,
             direction: "out",
+            reactionSource: keepParts ? "parts" : "single",
             ...(outGroupName && outGroupName !== chat_id
               ? { group_name: outGroupName }
               : {}),
@@ -4213,6 +4218,7 @@ const handleToolCall = async (
           ts: new Date().toISOString(),
           replied: true,
           direction: "out",
+          reactionSource: "single",
           ...(pollGroupName && pollGroupName !== chat_id
             ? { group_name: pollGroupName }
             : {}),
