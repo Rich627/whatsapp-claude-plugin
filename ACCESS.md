@@ -116,7 +116,7 @@ Each enabled group gets a config directory at `~/.whatsapp-channel/groups/<group
 | `config.md` | Personality, goals, and instructions for Claude in this group. User edits this.    |
 | `memory.md` | Conversation summaries appended by Claude automatically. Persists across sessions. |
 
-Created automatically when a group is added. Edit `config.md` to customize Claude's behavior per group. View or clear with `/whatsapp-channel:access group config <jid>` and `/whatsapp-channel:access group memory <jid>`.
+Created automatically when a group is added. Edit `config.md` to customize Claude's behavior per group. A section with exactly the heading `## Cron Jobs` schedules recurring tasks there, one per line, for example `- **Summary**: daily 9am sum up yesterday's messages` or, with a cron expression, `- **Summary**: sum up yesterday's messages (cron: "0 9 * * 1-5")`. View or clear with `/whatsapp-channel:access group config <jid>` and `/whatsapp-channel:access group memory <jid>`.
 
 ### LID identifiers
 
@@ -275,6 +275,23 @@ Two different notices, from the same script (`scripts/update-notice.ts`):
 | `/whatsapp-channel:access group rm 120363424405607157@g.us`      | Disable a group.                                                                                                                                                                                                                                                                                                                                   |
 | `/whatsapp-channel:access set ackReaction 👀`                    | Set a config key: `ackReaction`, `replyToMode`, `textChunkLimit`, `chunkMode`, `mentionPatterns`.                                                                                                                                                                                                                                                  |
 | `/whatsapp-channel:access set owner 886912345678@s.whatsapp.net` | The chat that receives permission requests and the only one that may approve them. Must already be on `allowFrom` (so it cannot be set before the first connect on a fresh install, when the linked account is added). Stamped once by the server if missing; removing that contact later sends requests to your own chat until you set a new one. |
+
+## Access control from a terminal
+
+Everything the access skill does, without Claude Code:
+
+```sh
+bun scripts/access.ts status                 # policy, allowlist, pending codes, groups
+bun scripts/access.ts policy pairing         # open the door
+bun scripts/access.ts pair <code>            # approve someone who messaged you
+bun scripts/access.ts allow <jid>            # add directly
+bun scripts/access.ts remove <jid>
+bun scripts/access.ts read-all on            # ask about every chat, not only the allowlisted ones
+bun scripts/access.ts group add <groupJid> [--mention] [--allow jid1,jid2]
+bun scripts/access.ts set replyToMode first  # ackReaction, textChunkLimit, chunkMode, mentionPatterns
+```
+
+Approving always needs the specific code, even when only one pairing is waiting: anyone can create a pending entry just by messaging the account, so "approve the pending one" is exactly what a prompt-injected request looks like. For the same reason this is a terminal command and deliberately **not** an MCP tool, so nothing arriving over WhatsApp can reach it.
 
 ## Config file
 

@@ -13,6 +13,8 @@ The MCP server connects to WhatsApp as a linked device (like WhatsApp Web) and p
 
 ## Quick Setup
 
+The [README](./README.md) is the step-by-step guide. This is the short version, plus the channel flag, contacts and groups.
+
 **1. Install the plugin.**
 
 ```
@@ -54,7 +56,7 @@ The pairing code appears automatically in your session. On your phone:
 
 Once paired, your own number is **auto-added to the allowlist** and the policy is **auto-locked to allowlist mode**.
 
-> `--dangerously-load-development-channels` is what lets an inbound message wake the session; `--channels` only accepts plugins on the research-preview allowlist, which this one is not. Claude Code warns against loading downloaded channels this way, because a channel puts other people's text into your session. Keep the allowlist to people you trust and keep permission prompts on.
+> `--dangerously-load-development-channels` is what lets an inbound message wake the session; `--channels` only accepts plugins on the research-preview allowlist, which this one is not. Claude Code warns against loading downloaded channels this way, because a channel puts other people's text into your session. Keep the allowlist to people you trust and keep permission prompts on. Without the flag the tools still load, but nothing wakes the session when a message arrives: it waits until you, or a [watchdog](./scripts/watchdog.sh), ask Claude to check.
 
 **4. Add other contacts (optional).**
 
@@ -119,7 +121,7 @@ To auto-allow only the WhatsApp tools, add them to your `~/.claude/settings.json
 
 ### Permission relay
 
-When Claude needs to run a tool that requires approval and no one is at the terminal, the request is forwarded to all allowlisted WhatsApp contacts. Reply `yes <code>` or `no <code>` from WhatsApp to approve or deny.
+When Claude needs to run a tool that requires approval and no one is at the terminal, the request is sent to the `owner` on WhatsApp, and only the owner can answer it ([ACCESS.md](./ACCESS.md#skill-reference)). React to it with 👍 or 👎, or reply `yes <code>` or `no <code>`.
 
 ## Access control
 
@@ -193,7 +195,7 @@ Messages that were deleted do not come back.
 | `since`, `until`  | Messages from that time on, and up to and including that time                                                                                            |
 | `limit`, `before` | How many at once: the newest 30 unless set, at most 100. `before` gets the next page further back; the answer says what to pass                          |
 
-It compares letters, not meaning, so the assistant may have to try more than one word. It looks at the text of a message, its caption and the file name of a document. What a photo shows, what a document says and what is said in a voice note is not searched, unless the voice note was [transcribed](./README.md#voice-transcription-optional) when it came in.
+It compares letters, not meaning, so the assistant may have to try more than one word. It looks at the text of a message, its caption and the file name of a document. What a photo shows, what a document says and what is said in a voice note is not searched, unless the voice note was [transcribed](#voice-transcription-optional) when it came in.
 
 **Dates**, here and in `catch_up`, `list_chats` and `fetch_older_messages`: `2024`, `2024-03`, `2024-03-05`, `2024-03-05 18:30`, `today`, `yesterday`, or how long ago: `30 days`, `2 weeks`, `3 months`, `1 year`. They go by this computer's clock. `until` includes the whole day, month or year it names.
 
@@ -240,6 +242,26 @@ WHATSAPP_ATTACH_DIRS=~/.whatsapp-channel/outbox:~/Pictures/share
 ```
 
 With it set, only files received into `~/.whatsapp-channel/inbox/` or living under a listed directory can be attached; everything else is refused before it is read. The blocklist above still applies inside the listed directories. Unset or empty keeps the default behaviour.
+
+## Voice transcription (optional)
+
+With this set up, incoming voice notes arrive as text. Without it they arrive as plain attachments.
+
+One-time setup (Apple Silicon, mlx-whisper):
+
+```bash
+brew install ffmpeg                      # mlx-whisper uses it to decode audio
+python3 -m venv ~/whisper-env
+source ~/whisper-env/bin/activate
+pip install mlx-whisper
+cp scripts/whisper-transcribe.sh ~/whisper-transcribe.sh
+chmod +x ~/whisper-transcribe.sh
+~/whisper-transcribe.sh path/to/sample.ogg   # optional: test
+```
+
+The reference script uses `mlx-community/whisper-large-v3-turbo` — accurate, fast, multilingual. Swap the model in the script if you prefer a smaller one.
+
+**Cloud alternative.** To skip the local setup, open `/plugin`, pick this plugin, and set **Voice transcription provider** to `groq` or `openai` along with that provider's API key. Keys are kept in your OS keychain, not in `settings.json`. Voice notes are then uploaded to `api.groq.com` or `api.openai.com` for transcription. The older `TRANSCRIPTION_PROVIDER`, `GROQ_API_KEY` and `OPENAI_API_KEY` environment variables still work.
 
 ## Polls
 
@@ -342,6 +364,55 @@ If something still seems stuck (most likely after killing a terminal outside Cla
 pkill -f "whatsapp.*server"
 ```
 
+## Other MCP clients (Codex CLI, Gemini CLI, Cursor)
+
+The server is a plain stdio MCP server, so any MCP client can run it. Two things are Claude Code specific and worth knowing before you start:
+
+- **Inbound messages are not pushed.** Waking a session on an incoming message uses `notifications/claude/channel`, a Claude Code extension. MCP has no standard equivalent that reaches the model, and other clients drop unknown notifications silently. Elsewhere the plugin is poll-based: call `wait_for_messages` (parks up to 40s; the first call on a connection returns whatever is already unreplied, later calls only what arrived since) or `catch_up` / `unreplied`. Most tool results also carry a count of unreplied messages, so a client finds out there is traffic on its next call. Three do not: `unreplied` and `wait_for_messages`, which just returned those very messages, and `catch_up` with no arguments, which is that count already.
+- **Setup is done from a terminal, not a slash command.** `/whatsapp-channel:access` and friends are Claude Code skills. Use `bun scripts/access.ts` instead (see [Access control from a terminal](./ACCESS.md#access-control-from-a-terminal)).
+
+Register the server with an absolute path — `${CLAUDE_PLUGIN_ROOT}` is substituted by Claude Code only:
+
+**Codex CLI** (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.whatsapp]
+command = "bun"
+args = ["run", "--cwd", "/absolute/path/to/whatsapp-channel", "start"]
+startup_timeout_sec = 30   # default 10 is tight for a first Baileys connect
+tool_timeout_sec = 120     # default 60; wait_for_messages parks for up to 40s
+```
+
+**Gemini CLI** (`~/.gemini/settings.json`)
+
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "bun",
+      "args": ["run", "--cwd", "/absolute/path/to/whatsapp-channel", "start"],
+      "timeout": 600000
+    }
+  }
+}
+```
+
+**Cursor** (`~/.cursor/mcp.json` for all projects, `.cursor/mcp.json` for one)
+
+```json
+{
+  "mcpServers": {
+    "whatsapp": {
+      "type": "stdio",
+      "command": "bun",
+      "args": ["run", "--cwd", "/absolute/path/to/whatsapp-channel", "start"]
+    }
+  }
+}
+```
+
+Only one client at a time can hold a state directory’s singleton lock. With Baileys, two connections using the same linked-device auth would kick each other off. Use separate state directories for separate numbers. A second server that shares one relays its calls to the first; see [Session conflicts](#session-conflicts).
+
 ## Statusline (optional)
 
 `scripts/statusline-role.ts` prints `WA:primary`, `WA:secondary` or
@@ -383,6 +454,21 @@ to the stamped path.
 
 Same-machine, read-only, never throws: a miss just means no segment, not a
 broken statusline.
+
+## Troubleshooting
+
+Start with `/whatsapp-channel:doctor`: it checks the server process, the device link, the singleton lock and the config, then walks you through the fixes.
+
+| Issue                               | Solution                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pairing code not showing            | Run `/whatsapp-channel:configure <phone>` first, then relaunch                                                                                                                                                                                                                                                                                                                                      |
+| 440 disconnect error                | Only one connection per auth state allowed. Kill stale processes: `pkill -f "whatsapp.*server"`                                                                                                                                                                                                                                                                                                     |
+| Session not waking on new messages  | Most common cause: launched without `--dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin`. Tools work but inbound pushes are dropped (`Channel notifications skipped` in the MCP debug log) — relaunch with the flag.                                                                                                                                            |
+| Messages not arriving               | Known Claude Code client bug ([#37933](https://github.com/anthropics/claude-code/issues/37933)). Server-side is correct, awaiting client fix.                                                                                                                                                                                                                                                       |
+| Replies still send, nothing arrives | Send a **DM** to the connected number as well as a group message — a DM that lands while groups stay silent means the group sender-key path, not the connection. `~/.whatsapp-channel/diag.log` records an `inbound upsert` line for every batch WhatsApp delivers, so it distinguishes "never arrived" from "arrived and was dropped". Set `WHATSAPP_DIAG_DEBUG=1` for Baileys' full debug stream. |
+| Older messages are missing          | The phone sends its old chats while a device is being linked, and the plugin keeps them only with [read-all](./ACCESS.md#read-all-mode) on. [Link once more](./README.md#already-linked-get-your-old-chats), or ask Claude to fetch the older messages of one chat. How far back it goes is up to the phone, and deleted messages do not come back.                                                 |
+| An old photo or file does not open  | WhatsApp's servers no longer have it, so Claude asks your phone to send it again. The phone has to be online and still have the file. If the phone needs more time, put `WHATSAPP_PHONE_WAIT_SECONDS=60` in `~/.whatsapp-channel/.env` (30 unless you set it).                                                                                                                                      |
+| Auth expired                        | Run `/whatsapp-channel:configure reset-auth` and re-pair                                                                                                                                                                                                                                                                                                                                            |
 
 ## Known limitations
 

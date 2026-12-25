@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.36.1",
+      notes: [
+        "The README is now a short setup guide. Its reference parts are in USAGE.md and ACCESS.md.",
+      ],
+    },
+    {
       version: "0.36.0",
       notes: [
         "Read-all now keeps every chat with no day limit. For less, set WHATSAPP_HISTORY_DAYS.",
