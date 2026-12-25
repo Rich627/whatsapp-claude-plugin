@@ -63,9 +63,9 @@ fi
 if [ "$has_phone" = false ]; then
 	msg="${provider_scope}WhatsApp plugin installed but not configured yet. Run /whatsapp-channel:setup to choose linked device (Baileys, the existing default) or official WhatsApp Cloud API. Linked device uses a phone pairing code or QR; Cloud API requires Meta business configuration and a public HTTPS webhook. Credentials must be entered in the user’s own terminal, never in chat. Existing linked-device installs keep their current provider."
 elif [ "$has_auth" = false ]; then
-	# Asked before linking because it cannot be made up for later: WhatsApp
-	# sends a device the recent older messages once, while it is being linked.
-	read_all_question="\n\nBefore they enter it, ask once whether you may read ALL their chats and groups or only the ones they allow. For all: /whatsapp-channel:access read-all on. WhatsApp sends recent older messages only while a device is being linked, so it has to be on by then."
+	# Asked before linking because later it takes linking once more: the phone
+	# sends its old chats while a device is being linked, not afterwards.
+	read_all_question="\n\nBefore they enter it, ask once whether you may read ALL their chats and groups or only the ones they allow. For all: /whatsapp-channel:access read-all on. The phone sends its old chats only while a device is being linked, so it has to be on by then."
 	if [[ -f ${ACCESS_FILE} ]] && json_has "${ACCESS_FILE}" '"readAll":true'; then
 		read_all_question=""
 	fi

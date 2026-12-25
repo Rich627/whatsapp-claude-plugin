@@ -1091,13 +1091,20 @@ describe("read-all", () => {
     }
   };
 
+  /** What `read-all on` prints with this in the env file. */
+  const onWith = (dir: string, env = "") => {
+    writeFileSync(join(dir, ".env"), env);
+    const { out, code } = run(dir, "read-all", "on");
+    expect(code, out).toBe(0);
+    return out;
+  };
+
   test("on: says what it does and closes pairing", () => {
     inDir((dir, saved) => {
-      writeFileSync(join(dir, ".env"), "WHATSAPP_MESSAGE_TTL_DAYS=30\n");
       run(dir, "allow", FRIEND);
       const { out, code } = run(dir, "read-all", "on");
       expect(code, out).toBe(0);
-      expect(out).toContain("30 days");
+      expect(out).toContain("AI model");
       // Who can still wake Claude, in numbers. And no advice to "group add":
       // that would hand a group the very thing read-all keeps from it.
       expect(out).toContain("1 contact(s) and 0 group(s)");
@@ -1106,6 +1113,67 @@ describe("read-all", () => {
       // otherwise get "Pairing required".
       expect(saved()).toMatchObject({ readAll: true, dmPolicy: "allowlist" });
       expect(run(dir, "status").out).toContain("readAll:    on");
+    });
+  });
+
+  // The user agrees to their whole WhatsApp being kept on disk on the strength
+  // of these lines, so they have to say what the server really does.
+  test("on: says where every message is kept, and that no day limit applies", () => {
+    inDir((dir) => {
+      const out = onWith(dir);
+      expect(out).toContain(join(dir, "history.db"));
+      expect(out).toContain("no day limit");
+      expect(out).toContain("WHATSAPP_HISTORY_DAYS"); // how to keep less
+      // The two ways to the old chats, for someone who is linked already.
+      expect(out).toContain("reset-auth");
+      expect(out).toContain("fetch its older messages");
+      // messages.jsonl's horizon is another matter: it changes nothing here.
+      expect(onWith(dir, "WHATSAPP_MESSAGE_TTL_DAYS=30\n")).toBe(out);
+    });
+  });
+
+  test("on: a limit set with WHATSAPP_HISTORY_DAYS is the one it names", () => {
+    inDir((dir) => {
+      const out = onWith(dir, "WHATSAPP_HISTORY_DAYS=365\n");
+      expect(out).toContain("for 365 days");
+      expect(out).not.toContain("no day limit");
+      expect(onWith(dir, "WHATSAPP_HISTORY_DAYS=1\n")).toContain("for 1 day ");
+    });
+  });
+
+  test("on, with the history switched off: promises only the short log", () => {
+    inDir((dir) => {
+      const out = onWith(
+        dir,
+        "WHATSAPP_HISTORY_DAYS=0\nWHATSAPP_MESSAGE_TTL_DAYS=14\n",
+      );
+      expect(out).toContain(join(dir, "messages.jsonl"));
+      expect(out).toContain("for 14 days");
+      expect(out).not.toContain("no day limit");
+      // Old chats would come in and not be kept, whichever way they came.
+      expect(out).not.toContain("reset-auth");
+      expect(out).not.toContain("older messages");
+    });
+  });
+
+  // The server keeps no history.db there, so nothing may promise one.
+  test("on, in static mode: promises only the short log, and says why", () => {
+    inDir((dir) => {
+      const out = onWith(dir, "WHATSAPP_ACCESS_MODE=static\n");
+      expect(out).toContain(join(dir, "messages.jsonl"));
+      expect(out).toContain("WHATSAPP_ACCESS_MODE");
+      expect(out).not.toContain("no day limit");
+      expect(out).not.toContain("reset-auth");
+    });
+  });
+
+  test("on: a WHATSAPP_HISTORY_DAYS that is no number of days counts as unset", () => {
+    inDir((dir) => {
+      const out = onWith(dir);
+      for (const value of ["", " ", "forever", "-3"])
+        expect(onWith(dir, `WHATSAPP_HISTORY_DAYS=${value}\n`), value).toBe(
+          out,
+        );
     });
   });
 
@@ -1129,17 +1197,41 @@ describe("read-all", () => {
     });
   });
 
-  test("off: stops storing, and says what stays on disk", () => {
+  test("off: stops storing, and says what stays on disk and for how long", () => {
     inDir((dir, saved) => {
       run(dir, "read-all", "on");
+      writeFileSync(join(dir, "history.db"), "");
       const { out, code } = run(dir, "read-all", "off");
       expect(code, out).toBe(0);
       expect(saved().readAll).toBeUndefined();
-      expect(out).toContain("messages.jsonl");
       // Off ends the reading at once, but what is on disk comes back with "on".
       expect(out).toContain("no longer shown to Claude");
+      expect(out).toContain(join(dir, "messages.jsonl"));
+      expect(out).toContain(join(dir, "history.db"));
+      expect(out).toContain("unused for 7 days");
       expect(run(dir, "status").out).toContain("readAll:    off");
       expect(run(dir, "policy", "pairing").code).toBe(0);
+    });
+  });
+
+  test("off: both files go by WHATSAPP_MESSAGE_TTL_DAYS, not by the history's own limit", () => {
+    inDir((dir) => {
+      writeFileSync(
+        join(dir, ".env"),
+        "WHATSAPP_MESSAGE_TTL_DAYS=1\nWHATSAPP_HISTORY_DAYS=365\n",
+      );
+      writeFileSync(join(dir, "history.db"), "");
+      const { out } = run(dir, "read-all", "off");
+      expect(out).toContain("unused for 1 day.");
+      expect(out).toContain("1 day old");
+      expect(out).not.toContain("365");
+    });
+  });
+
+  test("off: no word about a history.db that is not there", () => {
+    inDir((dir) => {
+      run(dir, "read-all", "on");
+      expect(run(dir, "read-all", "off").out).not.toContain("history.db");
     });
   });
 

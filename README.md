@@ -21,7 +21,7 @@ Both providers feed the same MCP channel and access gate.
 
 ## Quick start: all your chats, in every Claude Code chat
 
-This is a fork of [Rich627/whatsapp-claude-plugin](https://github.com/Rich627/whatsapp-claude-plugin) that adds **read-all mode**: Claude can read every chat and group of your WhatsApp account, and write to a contact or a group when you ask it to. People who write to you still cannot start anything in Claude.
+This is a fork of [Rich627/whatsapp-claude-plugin](https://github.com/Rich627/whatsapp-claude-plugin) that adds **read-all mode**: Claude can read and search every chat and group of your WhatsApp account, old messages and photos included, and write to a contact or a group when you ask it to. People who write to you still cannot start anything in Claude.
 
 Open Claude Code on your computer (the terminal, or the Code tab of the desktop app) and paste:
 
@@ -38,26 +38,47 @@ Claude does steps 1 to 3 and asks you first. You only type a code on your phone.
    claude plugin install whatsapp-channel@whatsapp-claude-plugin
    ```
 
-3. **Save your number and turn read-all on.** Do this before linking: WhatsApp sends your recent older messages only once, while a device is being linked. Run both commands in the plugin's folder (`installPath` in `claude plugin list --json`). The number is digits only, country code first:
+3. **Save your number and turn read-all on.** Do this before linking: the phone sends your old chats while a device is being linked, and the plugin keeps them only when read-all is on. Run both commands in the plugin's folder (`installPath` in `claude plugin list --json`). The number is digits only, country code first:
 
    ```sh
    bun scripts/provider.ts phone 886912345678
    bun scripts/access.ts read-all on
    ```
 
-4. **Link your phone.** Quit Claude and open it again, start a new chat and ask: _"Link my WhatsApp."_ Claude shows a code. On the phone open WhatsApp → **Linked Devices** (under Settings on iPhone, in the ⋮ menu on Android) → **Link a Device** → **Link with phone number instead**, and type the code.
+4. **Link your phone.** Quit Claude and open it again, start a new chat and ask: _"Link my WhatsApp."_ Claude shows a code. On the phone open WhatsApp → **Linked Devices** (under Settings on iPhone, in the ⋮ menu on Android) → **Link a Device** → **Link with phone number instead**, and type the code. Your old chats then come in by themselves. That can take a while: keep Claude open and the phone online.
 
-Now ask in any chat: _"What's new on WhatsApp?"_, _"What did Asha say today?"_, _"Read the Family group."_, _"Tell Ravi I will be 10 minutes late."_
+Now ask in any chat: _"What's new on WhatsApp?"_, _"What did Asha say today?"_, _"Read the Family group."_, _"Find where Asha sent her new address."_, _"What did we plan in the Trip group in March 2024?"_, _"Show me the photos Ravi sent last month."_, _"Tell Ravi I will be 10 minutes late."_
 
 Good to know:
 
 - **Sending.** Claude first shows you the text and who it goes to. When Claude Code then asks whether it may use `reply`, choose yes for this one time, not "don't ask again": that click is what keeps a wrong message from going out.
-- **How far back.** Messages are kept for 7 days. For more, up to 30, put `WHATSAPP_MESSAGE_TTL_DAYS=30` in `~/.whatsapp-channel/.env` before linking.
-- **What is stored.** The text of all your chats, on your computer only, in `~/.whatsapp-channel/messages.jsonl`. What Claude reads for you goes to the AI model, like everything else in a chat with Claude. `bun scripts/access.ts read-all off` turns it off.
+- **How far back.** Every message is kept, with no day limit. How many old ones come in while linking is up to the phone, and it may not send all it has. To go further back in one chat, ask: _"Fetch older messages from the Trip group."_ Deleted messages do not come back. To keep less, put for example `WHATSAPP_HISTORY_DAYS=365` in `~/.whatsapp-channel/.env`.
+- **Old photos and files.** Claude fetches one when you ask for it. WhatsApp's servers do not keep files forever. When one is gone there, your phone has to be online and still have it.
+- **What is stored.** The text of all your chats, and the keys that open their photos and files, on your computer only, in `~/.whatsapp-channel/history.db` (the last 7 days also in `messages.jsonl`). It is not encrypted. What Claude reads for you goes to the AI model, like everything else in a chat with Claude. `bun scripts/access.ts read-all off` hides it at once, and `history.db` is deleted 7 days later.
 - **Keep one Claude Code chat open** to receive messages. What was sent while none was open comes in when you open one again.
 - **Every computer is linked by itself**, as one of the linked devices WhatsApp allows.
 
-More: [Read-all mode](./ACCESS.md#read-all-mode).
+More: [Read-all mode](./ACCESS.md#read-all-mode) and [Message history](./USAGE.md#message-history).
+
+### Already linked? Get your old chats
+
+The phone hands over its old chats in one go only while a device is being linked. So link once more, with read-all on:
+
+1. Update the plugin, then quit Claude and open it again:
+
+   ```sh
+   claude plugin marketplace update whatsapp-claude-plugin
+   claude plugin update whatsapp-channel@whatsapp-claude-plugin
+   ```
+
+2. Turn read-all on, if it is not on yet: `/whatsapp-channel:access read-all on`.
+3. On the phone, open WhatsApp → **Linked Devices**, tap the device this plugin used and log it out.
+4. In Claude, run `/whatsapp-channel:configure reset-auth`. It deletes only the old link. Your settings, your allowlist and the messages you already have stay.
+5. Quit Claude completely, all its windows, open it again and link your phone as in step 4 of the [quick start](#quick-start-all-your-chats-in-every-claude-code-chat).
+
+To see how far it got, ask: _"How much of my WhatsApp history is saved?"_
+
+You would rather not link again? With read-all on, new messages are kept from now on, and Claude can still fetch the older messages of one chat when you ask.
 
 ## Installation
 
@@ -185,6 +206,7 @@ transcription and context recovery also work with Cloud API.
 - **Voice transcription.** Incoming voice notes are transcribed locally via mlx-whisper (see [setup](#voice-transcription-optional)); without the script they arrive as plain attachments.
 - **Access control.** Pairing codes, allowlists, and per-group policies gate every inbound message — strangers never reach your session. Managed via `/whatsapp-channel:access` in Claude Code, or `bun scripts/access.ts` anywhere.
 - **Read-all mode.** Off by default. Turned on, you can ask about every chat and group of your account and have Claude write there, while still only allowlisted chats reach a session by themselves. See [Read-all mode](./ACCESS.md#read-all-mode) (linked device).
+- **Message history.** With read-all on, every message is kept with no day limit. Claude can search it by words, person, chat, date or type, and open old photos and files. See [Message history](./USAGE.md#message-history) (linked device).
 - **Per-group personalities.** Each group gets its own `config.md` with a custom personality and conversation memory.
 - **Permission relay.** Approve or deny Claude's tool requests from WhatsApp with an emoji reaction (👍 / 👎).
 - **Cron tasks.** A `## Cron Jobs` section in a group's `config.md` schedules recurring server-side tasks.
@@ -199,7 +221,7 @@ WhatsApp linked device <──Baileys────────> MCP Server <─�
 WhatsApp business DMs   <──Cloud API/HTTPS─> MCP Server
 ```
 
-The server (a single Bun process) holds either the linked-device connection or the Cloud API webhook listener and forwards inbound messages after they pass the access gate. Claude acts through shared MCP tools such as `reply`, `react`, `download_attachment`, `status`, `unreplied`, `list_chats` and `catch_up`. Provider-specific tools include linked-device group/edit operations, polls (`send_poll`), `set_presence`, read receipts (`mark_read`), and Cloud `send_template`. Runtime state lives in `~/.whatsapp-channel/` (or `WHATSAPP_STATE_DIR`), never in the repo.
+The server (a single Bun process) holds either the linked-device connection or the Cloud API webhook listener and forwards inbound messages after they pass the access gate. Claude acts through shared MCP tools such as `reply`, `react`, `download_attachment`, `status`, `unreplied`, `list_chats` and `catch_up`. Provider-specific tools include linked-device group/edit operations, the message history (`search_messages`, `fetch_older_messages`), polls (`send_poll`), `set_presence`, read receipts (`mark_read`), and Cloud `send_template`. Runtime state lives in `~/.whatsapp-channel/` (or `WHATSAPP_STATE_DIR`), never in the repo.
 
 Messages sent by Claude appear from your linked personal number or configured business number. Use a dedicated number if you want a distinct assistant identity.
 
@@ -230,12 +252,13 @@ The reference script uses `mlx-community/whisper-large-v3-turbo` — accurate, f
 | Session not waking on new messages  | Most common cause: launched without `--dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin`. Tools work but inbound pushes are dropped (`Channel notifications skipped` in the MCP debug log) — relaunch with the flag.                                                                                                                                            |
 | Messages not arriving               | Known Claude Code client bug ([#37933](https://github.com/anthropics/claude-code/issues/37933)). Server-side is correct, awaiting client fix.                                                                                                                                                                                                                                                       |
 | Replies still send, nothing arrives | Send a **DM** to the connected number as well as a group message — a DM that lands while groups stay silent means the group sender-key path, not the connection. `~/.whatsapp-channel/diag.log` records an `inbound upsert` line for every batch WhatsApp delivers, so it distinguishes "never arrived" from "arrived and was dropped". Set `WHATSAPP_DIAG_DEBUG=1` for Baileys' full debug stream. |
-| Older messages are missing          | WhatsApp sends them only while a device is being linked, and the plugin keeps them only with [read-all](./ACCESS.md#read-all-mode) on. Turn it on, remove the old device on the phone, run `/whatsapp-channel:configure reset-auth` and link again.                                                                                                                                                 |
+| Older messages are missing          | The phone sends its old chats while a device is being linked, and the plugin keeps them only with [read-all](./ACCESS.md#read-all-mode) on. [Link once more](#already-linked-get-your-old-chats), or ask Claude to fetch the older messages of one chat. How far back it goes is up to the phone, and deleted messages do not come back.                                                            |
+| An old photo or file does not open  | WhatsApp's servers no longer have it, so Claude asks your phone to send it again. The phone has to be online and still have the file. If the phone needs more time, put `WHATSAPP_PHONE_WAIT_SECONDS=60` in `~/.whatsapp-channel/.env` (30 unless you set it).                                                                                                                                      |
 | Auth expired                        | Run `/whatsapp-channel:configure reset-auth` and re-pair                                                                                                                                                                                                                                                                                                                                            |
 
 ## Documentation
 
-Full documentation lives in [USAGE.md](./USAGE.md): [access control](./USAGE.md#access-control), the [tools exposed to the assistant](./USAGE.md#tools-exposed-to-the-assistant), [dual-account setup](./USAGE.md#dual-account-setup), [session conflicts](./USAGE.md#session-conflicts), and [resetting auth](./USAGE.md#resetting-auth).
+Full documentation lives in [USAGE.md](./USAGE.md): [access control](./USAGE.md#access-control), the [tools exposed to the assistant](./USAGE.md#tools-exposed-to-the-assistant), [message history](./USAGE.md#message-history), [dual-account setup](./USAGE.md#dual-account-setup), [session conflicts](./USAGE.md#session-conflicts), and [resetting auth](./USAGE.md#resetting-auth).
 
 ## Contributing
 

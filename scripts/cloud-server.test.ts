@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -294,6 +295,8 @@ test("real Cloud MCP server preserves access, permission identity and singleton 
     expect(names).toContain("send_template");
     expect(names).toContain("reply");
     expect(names).not.toContain("list_groups");
+    expect(names).not.toContain("search_messages");
+    expect(names).not.toContain("fetch_older_messages");
     expect(names).not.toContain("edit_message");
     expect(names).not.toContain("send_poll");
     expect(names).not.toContain("mark_read");
@@ -982,6 +985,25 @@ test("Cloud forwards no reaction unless WHATSAPP_REACTIONS=1", async () => {
     expect(
       server.loggedLines().some((line) => line.id === "owner-reaction"),
     ).toBe(false);
+  } finally {
+    await server.close();
+  }
+}, 60000);
+
+test("Cloud mode leaves the linked account's saved history alone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wa-cloud-server-"));
+  const history = join(dir, "history.db");
+  writeFileSync(history, "every old message");
+  const then = Date.now() / 1000 - 8 * 24 * 60 * 60;
+  utimesSync(history, then, then);
+  // The setting is still on, it only does nothing here.
+  const access = { dmPolicy: "allowlist", allowFrom: [], readAll: true };
+  const server = await startCloudServer(
+    { ...access, groups: {}, pending: {} },
+    { dir },
+  );
+  try {
+    expect(existsSync(history)).toBe(true);
   } finally {
     await server.close();
   }

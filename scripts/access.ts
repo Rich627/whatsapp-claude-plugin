@@ -54,6 +54,7 @@ import {
 import { wizardCmd } from "./wizard-cmd";
 import { DAY_MS, resolveTtlMs } from "../lib/message-view";
 import { channelProvider, stateEnvironment } from "../lib/provider";
+import { historyDays } from "../lib/read-all";
 
 const STATE_DIR =
   process.env.WHATSAPP_STATE_DIR ?? join(homedir(), ".whatsapp-channel");
@@ -65,6 +66,9 @@ const GROUPS_META_FILE = join(STATE_DIR, "groups-meta.json");
 const DM_ACTIVITY_FILE = join(STATE_DIR, "dm-activity.json");
 const CONTACTS_FILE = join(STATE_DIR, "contacts.json");
 const LID_MAP_FILE = join(STATE_DIR, "lid-map.json");
+// Both are the server's: this script only says what they keep.
+const MESSAGE_LOG = join(STATE_DIR, "messages.jsonl");
+const HISTORY_FILE = join(STATE_DIR, "history.db");
 // `review`'s wait signal: the wizard's window returns instantly (`start`,
 // `osascript`), so `review` cannot wait on the child process exiting - it
 // polls for this file instead. Written by touchPickerDone from a
@@ -1114,18 +1118,31 @@ function onCloud(): boolean {
   }
 }
 
+const dayCount = (days: number): string =>
+  `${days} day${days === 1 ? "" : "s"}`;
+
 function readAll(mode: string): void {
   if (mode !== "on" && mode !== "off") die("read-all takes on or off.");
-  const { ms } = resolveTtlMs(
-    stateEnvironment(join(STATE_DIR, ".env")).WHATSAPP_MESSAGE_TTL_DAYS,
+  const envFile = join(STATE_DIR, ".env");
+  const env = stateEnvironment(envFile);
+  const logDays = dayCount(
+    resolveTtlMs(env.WHATSAPP_MESSAGE_TTL_DAYS).ms / DAY_MS,
   );
-  const days = `${ms / DAY_MS} days`;
   if (mode === "off") {
     const a = load();
     delete a.readAll;
     save(a);
     process.stdout.write(
-      `read-all = off. From now on only allowlisted chats are stored, and the others are no longer shown to Claude.\nTheir stored text stays in ${join(STATE_DIR, "messages.jsonl")} until it is ${days} old, and can be read again if you turn read-all back on; delete that file to drop the whole log now.\n`,
+      [
+        "read-all = off. From now on only allowlisted chats are stored, and the others are no longer shown to Claude.",
+        "What is already saved stays on this computer for now, and can be read again if you turn read-all back on:",
+        ...(existsSync(HISTORY_FILE)
+          ? [
+              `- ${HISTORY_FILE}, the whole history: deleted once it has gone unused for ${logDays}. Delete it yourself to drop it now.`,
+            ]
+          : []),
+        `- ${MESSAGE_LOG}: each message goes when it is ${logDays} old. Deleting this file drops the log of your allowlisted chats too.`,
+      ].join("\n") + "\n",
     );
     return;
   }
@@ -1139,12 +1156,27 @@ function readAll(mode: string): void {
   // in that would be your own friends.
   if (a.dmPolicy === "pairing") a.dmPolicy = "allowlist";
   save(a);
+  // As the server does it (keepsHistory): in static mode it has no history.db.
+  const isStatic = env.WHATSAPP_ACCESS_MODE === "static";
+  const days = isStatic ? 0 : historyDays(env.WHATSAPP_HISTORY_DAYS).days;
+  const kept =
+    days === Infinity
+      ? `with no day limit, in ${HISTORY_FILE}. To keep less, set WHATSAPP_HISTORY_DAYS in ${envFile}.`
+      : days > 0
+        ? `for ${dayCount(days)} (WHATSAPP_HISTORY_DAYS), in ${HISTORY_FILE}.`
+        : `for ${logDays}, in ${MESSAGE_LOG}. Nothing is kept longer, because ${isStatic ? "WHATSAPP_ACCESS_MODE is static" : "WHATSAPP_HISTORY_DAYS is 0"}.`;
   process.stdout.write(
     [
       "read-all = on. Ask Claude about any chat, or ask it to write to a saved contact or a group you are in.",
-      `- The text of every message in every chat, both sides, is kept on this computer for ${days} (WHATSAPP_MESSAGE_TTL_DAYS), and goes to Claude when you ask about that chat.`,
+      `- Every message in every chat, both sides, is kept on this computer ${kept}`,
+      "- What Claude reads for you goes to the AI model.",
       `- Only allowlisted chats can start something in Claude by themselves, as before: ${a.allowFrom.length} contact(s) and ${Object.keys(a.groups).length} group(s) now.`,
-      "- WhatsApp sends recent older messages only at the moment a device is linked. Already linked? They come with the next link.",
+      ...(days === 0
+        ? []
+        : [
+            "- Old chats come in while a device is being linked; the phone decides how far back. Already linked? Remove the old device on the phone (WhatsApp > Linked Devices), run /whatsapp-channel:configure reset-auth, restart Claude and link again.",
+            "- For one chat, just ask Claude to fetch its older messages.",
+          ]),
       ...(a.dmPolicy === "disabled"
         ? [
             "- NOT ACTIVE YET: dmPolicy is disabled, which stops everything. Run: policy allowlist",

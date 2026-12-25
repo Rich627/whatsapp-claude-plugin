@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { proto } from "@whiskeysockets/baileys";
 import {
   formatChatList,
+  formatSavedChats,
+  historyDays,
   indentLines,
   localTime,
   messageText,
   namesChat,
   nameToGive,
   olderPage,
+  readAllInstructions,
+  savedSummary,
   withoutRepeats,
 } from "./read-all";
 
@@ -85,6 +89,135 @@ describe("formatChatList", () => {
     expect(formatChatList([], 20, 7)).toBe(
       "No messages on record in the last 7 days.",
     );
+  });
+});
+
+describe("formatSavedChats", () => {
+  const chat = (n: number, name: string, newest: string, fresh = 0) => ({
+    chatId: `91980000000${n}@s.whatsapp.net`,
+    name,
+    fresh,
+    messages: n * 1000,
+    oldest: Date.parse("2021-03-04T12:00:00.000Z"),
+    newest: Date.parse(newest),
+  });
+  const chats = [
+    chat(2, "Asha", "2026-12-25T09:30:00.000Z", 3),
+    chat(1, "Ravi", "2022-01-01T10:00:00.000Z"),
+  ];
+
+  test("says how much is saved of each chat and since when", () => {
+    const rows = formatSavedChats(chats, 20, 7).split("\n");
+    expect(rows[0]).toContain("2 chats with messages");
+    expect(rows[0]).toContain("in the last 7 days");
+    expect(rows.slice(1)).toEqual([
+      `Asha [DM] •••••0002 — 3 new, last ${localTime("2026-12-25T09:30:00.000Z")}, 2,000 saved since 2021-03-04`,
+      `Ravi [DM] •••••0001 — 0 new, last ${localTime("2022-01-01T10:00:00.000Z")}, 1,000 saved since 2021-03-04`,
+    ]);
+  });
+
+  test("a date range counts what is in it, and nothing as new", () => {
+    const rows = formatSavedChats(chats, 20, 7, true).split("\n");
+    expect(rows[0]).toContain("2 chats with messages in that time");
+    expect(rows[2]).toBe(
+      `Ravi [DM] •••••0001 — 1,000 messages, last ${localTime("2022-01-01T10:00:00.000Z")}`,
+    );
+  });
+
+  test("what the limit leaves out is counted, and nothing found says so", () => {
+    const text = formatSavedChats(chats, 1, 7);
+    expect(text).not.toContain("Ravi");
+    expect(text).toContain("1 more");
+    expect(formatSavedChats([], 20, 7)).toBe("No messages are saved yet.");
+    expect(formatSavedChats([], 20, 7, true)).toBe(
+      "No saved messages in that time.",
+    );
+  });
+});
+
+describe("savedSummary", () => {
+  test("how much there is, since when, and how many files", () => {
+    expect(
+      savedSummary({
+        messages: 48211,
+        chats: 311,
+        media: 5120,
+        oldest: Date.parse("2021-03-02T12:00:00.000Z"),
+      }),
+    ).toBe(
+      "Saved history: 48,211 messages in 311 chats since 2021-03-02, 5,120 with a file that can be opened.",
+    );
+  });
+
+  test("one of each, and none at all", () => {
+    expect(
+      savedSummary({
+        messages: 1,
+        chats: 1,
+        media: 0,
+        oldest: Date.parse("2021-03-02T12:00:00.000Z"),
+      }),
+    ).toContain("1 message in 1 chat since");
+    expect(savedSummary({ messages: 0, chats: 0, media: 0 })).toBe(
+      "Saved history: nothing yet.",
+    );
+  });
+});
+
+describe("historyDays", () => {
+  test("unset keeps everything", () => {
+    for (const raw of [undefined, "", "  "])
+      expect(historyDays(raw)).toEqual({ days: Infinity, note: "" });
+  });
+
+  test("a number of days, and 0 to save nothing", () => {
+    expect(historyDays("30")).toEqual({ days: 30, note: "" });
+    expect(historyDays(" 365 ")).toEqual({ days: 365, note: "" });
+    expect(historyDays("0")).toEqual({ days: 0, note: "" });
+  });
+
+  test("a value nobody can read deletes nothing and is reported", () => {
+    for (const raw of ["30d", "-1", "abc", "NaN"]) {
+      const { days, note } = historyDays(raw);
+      expect(days).toBe(Infinity);
+      expect(note).toContain("WHATSAPP_HISTORY_DAYS");
+    }
+    expect(historyDays("x\ny").note).not.toContain("\n");
+  });
+});
+
+describe("readAllInstructions", () => {
+  test("with a saved history: how to search it and how to get more", () => {
+    const text = readAllInstructions(Infinity).join("\n");
+    for (const tool of [
+      "list_chats",
+      "catch_up",
+      "search_messages",
+      "fetch_older_messages",
+      "download_attachment",
+    ])
+      expect(text).toContain(tool);
+    expect(text).not.toContain("days back");
+  });
+
+  test("without one it promises only what the log holds", () => {
+    const text = readAllInstructions(7, false).join("\n");
+    expect(text).toContain("7 days back");
+    expect(text).not.toContain("search_messages");
+    expect(text).not.toContain("fetch_older_messages");
+  });
+
+  test("a history with an end says where it is", () => {
+    expect(readAllInstructions(30).join("\n")).toContain("30 days back");
+  });
+});
+
+describe("olderPage without a cursor", () => {
+  test("is the newest page", () => {
+    const lines = ["09", "10", "11"].map((hour) => ({
+      ts: `2026-12-25T${hour}:00:00.000Z`,
+    }));
+    expect(olderPage(lines, 2)).toEqual(lines.slice(1));
   });
 });
 
@@ -367,6 +500,16 @@ describe("the name a send gives", () => {
     expect(namesChat("~Mum", stranger, all)).toBe(false);
     expect(namesChat("Mum [DM] •••••2222", mum, all)).toBe(true);
     expect(namesChat("Mum [DM] •••••2222", stranger, all)).toBe(false);
+  });
+
+  test("a character nobody can see does not make it another name", () => {
+    const group = { chatId: "120363000000000001@g.us", name: "Mum\u200b" };
+    const all = [mum, group];
+    expect(nameToGive(group, all)).toBe(
+      "Mum\u200b [group] 120363000000000001@g.us",
+    );
+    expect(namesChat("Mum\u200b", group, all)).toBe(false);
+    expect(namesChat("Mum", mum, all)).toBe(false);
   });
 });
 
