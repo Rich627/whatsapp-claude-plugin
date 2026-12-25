@@ -696,7 +696,7 @@ test("Cloud delivers a reaction on the agent's own message, and only that", asyn
     // A reaction on a permission request answers it and is not forwarded.
     server.send(permissionRequest("request-reaction"));
     await until(() => server.graphSends().length === 3);
-    await server.deliver("886900000001", "permission-reaction", "👍", "sent-3");
+    await server.deliver("886900000001", "permission-reaction", "👍🏽", "sent-3");
     await until(() =>
       server.notifications.some(
         (entry) =>

@@ -98,6 +98,7 @@ import {
   readReceiptsEnabled,
 } from "./lib/read-receipts";
 import {
+  permissionAnswer,
   quotePart,
   reactedOwnMessage,
   reactionEmoji,
@@ -6085,9 +6086,8 @@ async function handlePermissionReactions(
     const pending = permissionMessageMap.get(key.id);
     if (!pending) continue;
     const emoji = reaction.text;
-    const isApprove = ["👍", "✅", "👌", "🆗"].includes(emoji);
-    const isDeny = ["👎", "❌", "🚫", "✋"].includes(emoji);
-    if (!isApprove && !isDeny) continue;
+    const behavior = permissionAnswer(emoji);
+    if (!behavior) continue;
     const reactorJid =
       reaction.key?.participant ?? reaction.key?.remoteJid ?? "";
     // Same normalizing comparison claimPermission uses, for the same
@@ -6120,11 +6120,11 @@ async function handlePermissionReactions(
       method: "notifications/claude/channel/permission",
       params: {
         request_id: pending.requestId,
-        behavior: isApprove ? "allow" : "deny",
+        behavior,
       },
     });
     logDiag(
-      `${LOG_PREFIX}: permission ${pending.requestId} ${isApprove ? "approved" : "denied"} via reaction ${emoji}\n`,
+      `${LOG_PREFIX}: permission ${pending.requestId} ${behavior === "allow" ? "approved" : "denied"} via reaction ${emoji}\n`,
     );
   }
 }

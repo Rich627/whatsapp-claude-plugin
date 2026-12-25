@@ -12,6 +12,18 @@ export function reactionsEnabled(raw: string | undefined): boolean {
   return raw?.trim() === "1";
 }
 
+/** What an emoji on a permission request answers; undefined for no answer.
+ *  👍🏽 is 👍 plus a skin-tone character, so tones are dropped before comparing.
+ *  A reaction taken back has no text. */
+export function permissionAnswer(
+  raw: string | null | undefined,
+): "allow" | "deny" | undefined {
+  const emoji = (raw ?? "").replace(/\p{Emoji_Modifier}/gu, "");
+  if (["👍", "✅", "👌", "🆗"].includes(emoji)) return "allow";
+  if (["👎", "❌", "🚫", "✋"].includes(emoji)) return "deny";
+  return undefined;
+}
+
 const MAX_EMOJI_LENGTH = 32;
 const MAX_QUOTE_CHARS = 80;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
