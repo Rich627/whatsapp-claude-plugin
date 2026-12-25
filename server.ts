@@ -103,6 +103,7 @@ import {
   reactionEmoji,
   reactionsEnabled,
   reactionText,
+  reactorOf,
   recordEdit,
   RepliesInFlight,
   type Part,
@@ -6088,8 +6089,7 @@ async function handlePermissionReactions(
     const isApprove = ["👍", "✅", "👌", "🆗"].includes(emoji);
     const isDeny = ["👎", "❌", "🚫", "✋"].includes(emoji);
     if (!isApprove && !isDeny) continue;
-    const reactorJid =
-      reaction.key?.participant ?? reaction.key?.remoteJid ?? "";
+    const reactorJid = reactorOf(reaction.key);
     // Same normalizing comparison claimPermission uses, for the same
     // reason: the owner reaches us as @lid or as a phone jid depending on
     // the path. A mismatch is dropped WITHOUT deleting the entry, so the
