@@ -57,6 +57,14 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.35.0",
+      notes: [
+        "Read-all mode: ask Claude about every chat, or to write there: /whatsapp-channel:access read-all on",
+        "New list_chats tool: which chats had messages, newest first.",
+        "catch_up reads further back with `before`.",
+      ],
+    },
+    {
       version: "0.34.1",
       notes: [
         "Reactions on older replies are skipped when the exact message text is unknown.",

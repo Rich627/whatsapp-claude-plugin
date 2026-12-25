@@ -30,5 +30,10 @@ to fix the issue before any public disclosure.
   the git history or in a PR, treat it as a security report.
 - Access control (DM/group allowlists, pairing codes, LID↔phone mapping) is a security
   boundary. Bugs that let an unauthorized sender trigger the agent are in scope.
+- [Read-all mode](./ACCESS.md#read-all-mode) stores and shows chats nobody allowlisted.
+  In scope: any way such a chat acts by itself (wakes a session, gets an answer, a
+  reaction or a read receipt, approves something), any way a message can look like
+  another sender's or the user's own, and any way to send to someone the user has no
+  chat with.
 - This is a hobbyist/community project with no formal SLA, but genuine reports will
   always get a response.

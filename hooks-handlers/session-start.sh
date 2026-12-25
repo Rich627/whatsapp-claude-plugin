@@ -63,7 +63,13 @@ fi
 if [ "$has_phone" = false ]; then
 	msg="${provider_scope}WhatsApp plugin installed but not configured yet. Run /whatsapp-channel:setup to choose linked device (Baileys, the existing default) or official WhatsApp Cloud API. Linked device uses a phone pairing code or QR; Cloud API requires Meta business configuration and a public HTTPS webhook. Credentials must be entered in the user’s own terminal, never in chat. Existing linked-device installs keep their current provider."
 elif [ "$has_auth" = false ]; then
-	msg="${provider_scope}WhatsApp phone number is configured but device is not paired yet.\n\nThe user needs to:\n1. Exit and launch: claude --dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin\n2. The pairing code appears automatically in the session\n3. Enter it on phone: WhatsApp > Linked Devices > Link with phone number instead"
+	# Asked before linking because it cannot be made up for later: WhatsApp
+	# sends a device the recent older messages once, while it is being linked.
+	read_all_question="\n\nBefore they enter it, ask once whether you may read ALL their chats and groups or only the ones they allow. For all: /whatsapp-channel:access read-all on. WhatsApp sends recent older messages only while a device is being linked, so it has to be on by then."
+	if [[ -f ${ACCESS_FILE} ]] && json_has "${ACCESS_FILE}" '"readAll":true'; then
+		read_all_question=""
+	fi
+	msg="${provider_scope}WhatsApp phone number is configured but the device is not linked yet. When the user wants to link it, this session can do it:\n\n1. Call the WhatsApp status tool. It gives a pairing code, a few seconds after the start.\n2. The user enters it on the phone: WhatsApp > Linked Devices > Link a Device > Link with phone number instead.${read_all_question}\n\nOnly for incoming messages to wake a session by themselves does it have to be started with: claude --dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin"
 elif [ "$has_contacts" = false ]; then
 	# The access screen is the normal route; pairing stays because it
 	# is the only route for someone who has never messaged this account.

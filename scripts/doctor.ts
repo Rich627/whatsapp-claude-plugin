@@ -373,6 +373,7 @@ function checkServer(): void {
 const VALID_POLICIES = ["pairing", "allowlist", "disabled"];
 
 type AccessShape = {
+  readAll?: boolean;
   owner?: string;
   ownerExplicit?: boolean;
   dmPolicy: string;
@@ -438,7 +439,7 @@ function checkAccess(): AccessShape | null {
   report(
     "PASS",
     "access-config",
-    `dmPolicy: ${ok.dmPolicy}, ${ok.allowFrom.length} allowed contact(s), ${Object.keys(ok.groups).length} group(s)`,
+    `dmPolicy: ${ok.dmPolicy}, ${ok.allowFrom.length} allowed contact(s), ${Object.keys(ok.groups).length} group(s)${ok.readAll === true ? ", read-all on" : ""}`,
   );
   if (ok.dmPolicy === "disabled")
     report(

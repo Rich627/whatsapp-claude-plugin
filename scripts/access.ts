@@ -52,6 +52,7 @@ import {
   type GroupMeta,
 } from "./ranking";
 import { wizardCmd } from "./wizard-cmd";
+import { DAY_MS, resolveTtlMs } from "../lib/message-view";
 import { channelProvider, stateEnvironment } from "../lib/provider";
 
 const STATE_DIR =
@@ -95,6 +96,9 @@ type Access = {
   allowFrom: string[];
   groups: Record<string, GroupPolicy>;
   pending: Record<string, PendingEntry>;
+  // true = every chat of the linked account can be read, and written to when
+  // the user asks (see readAll below). Linked device only.
+  readAll?: boolean;
   // true only when `set owner` stored the owner. Linked-device mode stamps
   // allowFrom[0] on its own, so Cloud API trusts an owner only with this flag.
   ownerExplicit?: boolean;
@@ -186,6 +190,10 @@ const USAGE = `Usage: bun scripts/access.ts <command>
   forget <jid>                    purge a cached name/activity entry, even
                                    for a JID never allowlisted (see remove)
   policy <${POLICIES.join("|")}>   set the DM policy
+  read-all <on|off>               let yourself ask Claude about EVERY chat of
+                                   your account, contacts and groups, not only
+                                   the allowlisted ones. The others still never
+                                   reach Claude on their own.
   group add <groupJid> [--mention|--no-mention] [--allow a,b] [--roster|--no-roster] [--context|--no-context]
   group rm <groupJid>             stop responding in a group (files kept)
   review                          open the access screen in a NEW terminal
@@ -309,6 +317,15 @@ function status(): void {
   const lines = [
     `state dir:  ${STATE_DIR}`,
     `dmPolicy:   ${a.dmPolicy}`,
+    `readAll:    ${
+      a.readAll === true
+        ? cloud
+          ? "on, but ignored: it needs the linked-device connection"
+          : a.dmPolicy === "disabled"
+            ? "on, but dmPolicy is disabled, which stops it too"
+            : "on - every chat can be read, and written to when you ask"
+        : "off - only the chats below"
+    }`,
     `owner:      ${owner || (!cloud && a.allowFrom[0]) || "(none)"}${ownerNote}`,
     cloud
       ? '            Cloud has no fallback owner; runtime status verifies the recipient. Change with "set owner <jid>"'
@@ -1087,6 +1104,56 @@ function revokeCachedIdentity(
   return cached ? "kept" : "nothing";
 }
 
+function onCloud(): boolean {
+  try {
+    return (
+      channelProvider(stateEnvironment(join(STATE_DIR, ".env"))) === "cloud-api"
+    );
+  } catch {
+    return false; // a typo'd provider: status names it
+  }
+}
+
+function readAll(mode: string): void {
+  if (mode !== "on" && mode !== "off") die("read-all takes on or off.");
+  const { ms } = resolveTtlMs(
+    stateEnvironment(join(STATE_DIR, ".env")).WHATSAPP_MESSAGE_TTL_DAYS,
+  );
+  const days = `${ms / DAY_MS} days`;
+  if (mode === "off") {
+    const a = load();
+    delete a.readAll;
+    save(a);
+    process.stdout.write(
+      `read-all = off. From now on only allowlisted chats are stored, and the others are no longer shown to Claude.\nTheir stored text stays in ${join(STATE_DIR, "messages.jsonl")} until it is ${days} old, and can be read again if you turn read-all back on; delete that file to drop the whole log now.\n`,
+    );
+    return;
+  }
+  if (onCloud())
+    die(
+      "read-all needs the linked-device connection: a Cloud API business number has no chats of yours to read.",
+    );
+  const a = load();
+  a.readAll = true;
+  // Pairing answers whoever writes in with a code, and with every chat coming
+  // in that would be your own friends.
+  if (a.dmPolicy === "pairing") a.dmPolicy = "allowlist";
+  save(a);
+  process.stdout.write(
+    [
+      "read-all = on. Ask Claude about any chat, or ask it to write to a saved contact or a group you are in.",
+      `- The text of every message in every chat, both sides, is kept on this computer for ${days} (WHATSAPP_MESSAGE_TTL_DAYS), and goes to Claude when you ask about that chat.`,
+      `- Only allowlisted chats can start something in Claude by themselves, as before: ${a.allowFrom.length} contact(s) and ${Object.keys(a.groups).length} group(s) now.`,
+      "- WhatsApp sends recent older messages only at the moment a device is linked. Already linked? They come with the next link.",
+      ...(a.dmPolicy === "disabled"
+        ? [
+            "- NOT ACTIVE YET: dmPolicy is disabled, which stops everything. Run: policy allowlist",
+          ]
+        : []),
+    ].join("\n") + "\n",
+  );
+}
+
 function set(key: string, rawValue: string): void {
   if (!SET_KEYS.includes(key)) {
     die(`Unknown key "${key}". Supported: ${SET_KEYS.join(", ")}`);
@@ -1238,15 +1305,13 @@ switch (command) {
       // The server drops every non-allowlisted Cloud DM regardless, so
       // saying yes here would only mislead: pairing codes are for a personal
       // number, never for whoever writes to a public business number.
-      let cloud = false;
-      try {
-        cloud =
-          channelProvider(stateEnvironment(join(STATE_DIR, ".env"))) ===
-          "cloud-api";
-      } catch {}
-      if (cloud)
+      if (onCloud())
         die(
           "Pairing is unavailable with the Cloud API provider; allowlist contacts with `allow <jid>` instead",
+        );
+      if (a.readAll === true)
+        die(
+          "Pairing stays closed while read-all is on: everyone who writes to you would be asked to pair. Add someone with `allow <jid>` or `review`, or run `read-all off` first.",
         );
     }
     a.dmPolicy = mode;
@@ -1254,6 +1319,9 @@ switch (command) {
     process.stdout.write(`dmPolicy = ${mode}\n`);
     break;
   }
+  case "read-all":
+    readAll(requireArg(rest[0], "on or off"));
+    break;
   case "group":
     group(rest);
     break;

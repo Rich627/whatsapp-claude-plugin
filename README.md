@@ -19,10 +19,50 @@ Both providers feed the same MCP channel and access gate.
 > provider uses official API transport; confirm your use is permitted under
 > Meta's business and AI-provider rules before enabling it.
 
+## Quick start: all your chats, in every Claude Code chat
+
+This is a fork of [Rich627/whatsapp-claude-plugin](https://github.com/Rich627/whatsapp-claude-plugin) that adds **read-all mode**: Claude can read every chat and group of your WhatsApp account, and write to a contact or a group when you ask it to. People who write to you still cannot start anything in Claude.
+
+Open Claude Code on your computer (the terminal, or the Code tab of the desktop app) and paste:
+
+> Set up https://github.com/techyrohit2003/whatsapp-claude-plugin for me with read-all on, and link my WhatsApp.
+
+Claude does steps 1 to 3 and asks you first. You only type a code on your phone.
+
+1. **Get the two programs it needs**, if they are not there yet: Bun (`bun --version`, [install](https://bun.sh/docs/installation)) and the `claude` command (`claude --version`, [install](https://code.claude.com/docs/en/setup)).
+
+2. **Install the plugin.** Installed like this it works in every Claude Code chat on this computer: terminal, desktop app and VS Code. It does not work in cloud chats or on claude.ai, because the link to WhatsApp lives on your computer.
+
+   ```sh
+   claude plugin marketplace add techyrohit2003/whatsapp-claude-plugin
+   claude plugin install whatsapp-channel@whatsapp-claude-plugin
+   ```
+
+3. **Save your number and turn read-all on.** Do this before linking: WhatsApp sends your recent older messages only once, while a device is being linked. Run both commands in the plugin's folder (`installPath` in `claude plugin list --json`). The number is digits only, country code first:
+
+   ```sh
+   bun scripts/provider.ts phone 886912345678
+   bun scripts/access.ts read-all on
+   ```
+
+4. **Link your phone.** Quit Claude and open it again, start a new chat and ask: _"Link my WhatsApp."_ Claude shows a code. On the phone open WhatsApp → **Linked Devices** (under Settings on iPhone, in the ⋮ menu on Android) → **Link a Device** → **Link with phone number instead**, and type the code.
+
+Now ask in any chat: _"What's new on WhatsApp?"_, _"What did Asha say today?"_, _"Read the Family group."_, _"Tell Ravi I will be 10 minutes late."_
+
+Good to know:
+
+- **Sending.** Claude first shows you the text and who it goes to. When Claude Code then asks whether it may use `reply`, choose yes for this one time, not "don't ask again": that click is what keeps a wrong message from going out.
+- **How far back.** Messages are kept for 7 days. For more, up to 30, put `WHATSAPP_MESSAGE_TTL_DAYS=30` in `~/.whatsapp-channel/.env` before linking.
+- **What is stored.** The text of all your chats, on your computer only, in `~/.whatsapp-channel/messages.jsonl`. What Claude reads for you goes to the AI model, like everything else in a chat with Claude. `bun scripts/access.ts read-all off` turns it off.
+- **Keep one Claude Code chat open** to receive messages. What was sent while none was open comes in when you open one again.
+- **Every computer is linked by itself**, as one of the linked devices WhatsApp allows.
+
+More: [Read-all mode](./ACCESS.md#read-all-mode).
+
 ## Installation
 
 ```sh
-claude plugin marketplace add Rich627/whatsapp-claude-plugin
+claude plugin marketplace add techyrohit2003/whatsapp-claude-plugin
 claude plugin install whatsapp-channel@whatsapp-claude-plugin
 claude --dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin
 ```
@@ -122,6 +162,7 @@ bun scripts/access.ts policy pairing         # open the door
 bun scripts/access.ts pair <code>            # approve someone who messaged you
 bun scripts/access.ts allow <jid>            # add directly
 bun scripts/access.ts remove <jid>
+bun scripts/access.ts read-all on            # ask about every chat, not only the allowlisted ones
 bun scripts/access.ts group add <groupJid> [--mention] [--allow jid1,jid2]
 bun scripts/access.ts set replyToMode first  # ackReaction, textChunkLimit, chunkMode, mentionPatterns
 ```
@@ -143,6 +184,7 @@ transcription and context recovery also work with Cloud API.
 - **Reactions as answers.** With `WHATSAPP_REACTIONS=1`, an emoji someone puts on one of Claude's messages reaches the session as a message, so a ✅ on "Shall I book it?" is a yes (off by default).
 - **Voice transcription.** Incoming voice notes are transcribed locally via mlx-whisper (see [setup](#voice-transcription-optional)); without the script they arrive as plain attachments.
 - **Access control.** Pairing codes, allowlists, and per-group policies gate every inbound message — strangers never reach your session. Managed via `/whatsapp-channel:access` in Claude Code, or `bun scripts/access.ts` anywhere.
+- **Read-all mode.** Off by default. Turned on, you can ask about every chat and group of your account and have Claude write there, while still only allowlisted chats reach a session by themselves. See [Read-all mode](./ACCESS.md#read-all-mode) (linked device).
 - **Per-group personalities.** Each group gets its own `config.md` with a custom personality and conversation memory.
 - **Permission relay.** Approve or deny Claude's tool requests from WhatsApp with an emoji reaction (👍 / 👎).
 - **Cron tasks.** A `## Cron Jobs` section in a group's `config.md` schedules recurring server-side tasks.
@@ -157,7 +199,7 @@ WhatsApp linked device <──Baileys────────> MCP Server <─�
 WhatsApp business DMs   <──Cloud API/HTTPS─> MCP Server
 ```
 
-The server (a single Bun process) holds either the linked-device connection or the Cloud API webhook listener and forwards inbound messages after they pass the access gate. Claude acts through shared MCP tools such as `reply`, `react`, `download_attachment`, `status`, `unreplied` and `catch_up`. Provider-specific tools include linked-device group/edit operations, polls (`send_poll`), `set_presence`, read receipts (`mark_read`), and Cloud `send_template`. Runtime state lives in `~/.whatsapp-channel/` (or `WHATSAPP_STATE_DIR`), never in the repo.
+The server (a single Bun process) holds either the linked-device connection or the Cloud API webhook listener and forwards inbound messages after they pass the access gate. Claude acts through shared MCP tools such as `reply`, `react`, `download_attachment`, `status`, `unreplied`, `list_chats` and `catch_up`. Provider-specific tools include linked-device group/edit operations, polls (`send_poll`), `set_presence`, read receipts (`mark_read`), and Cloud `send_template`. Runtime state lives in `~/.whatsapp-channel/` (or `WHATSAPP_STATE_DIR`), never in the repo.
 
 Messages sent by Claude appear from your linked personal number or configured business number. Use a dedicated number if you want a distinct assistant identity.
 
@@ -188,6 +230,7 @@ The reference script uses `mlx-community/whisper-large-v3-turbo` — accurate, f
 | Session not waking on new messages  | Most common cause: launched without `--dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-claude-plugin`. Tools work but inbound pushes are dropped (`Channel notifications skipped` in the MCP debug log) — relaunch with the flag.                                                                                                                                            |
 | Messages not arriving               | Known Claude Code client bug ([#37933](https://github.com/anthropics/claude-code/issues/37933)). Server-side is correct, awaiting client fix.                                                                                                                                                                                                                                                       |
 | Replies still send, nothing arrives | Send a **DM** to the connected number as well as a group message — a DM that lands while groups stay silent means the group sender-key path, not the connection. `~/.whatsapp-channel/diag.log` records an `inbound upsert` line for every batch WhatsApp delivers, so it distinguishes "never arrived" from "arrived and was dropped". Set `WHATSAPP_DIAG_DEBUG=1` for Baileys' full debug stream. |
+| Older messages are missing          | WhatsApp sends them only while a device is being linked, and the plugin keeps them only with [read-all](./ACCESS.md#read-all-mode) on. Turn it on, remove the old device on the phone, run `/whatsapp-channel:configure reset-auth` and link again.                                                                                                                                                 |
 | Auth expired                        | Run `/whatsapp-channel:configure reset-auth` and re-pair                                                                                                                                                                                                                                                                                                                                            |
 
 ## Documentation

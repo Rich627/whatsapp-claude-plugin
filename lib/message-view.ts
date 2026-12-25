@@ -358,6 +358,26 @@ function deEllipsised(want: string): string {
   return stripped || want;
 }
 
+/** One chat as the ambiguity message lists it: name, kind, and a handle that
+ *  is a callable id for a group and a masked number for a person. resolveChat
+ *  takes the row back verbatim. Neither part alone is enough: two contacts
+ *  can share a name, and with a whole address book as candidates two people
+ *  sharing their last four digits is ordinary. */
+export function chatRow(ref: ChatRef): string {
+  const isGroup = ref.chatId.endsWith("@g.us");
+  const handle = isGroup ? groupAnchor(ref.chatId) : maskNumber(ref.chatId);
+  return `${ref.name} [${isGroup ? "group" : "DM"}] ${handle}`;
+}
+
+/** The digits of `want` when it is a phone number as people write one: spaces,
+ *  dashes, a plus, a leading zero, no country code. "" when it is not. Seven
+ *  digits at least, so a masked tail or a year never counts as a number. */
+function typedNumber(want: string): string {
+  if (!/^[+\d\s().-]+$/.test(want)) return "";
+  const digits = want.replace(/\D/g, "").replace(/^0+/, "");
+  return digits.length >= 7 ? digits : "";
+}
+
 export function resolveChat(
   candidates: ChatRef[],
   want: string,
@@ -395,12 +415,17 @@ export function resolveChat(
   // Lowercased HERE, not left to the caller: every comparison below is
   // against a lowercased name or id, so a mixed-case `want` matched nothing.
   want = want.toLowerCase();
+  const row = candidates.filter((c) => chatRow(c).toLowerCase() === want);
+  if (row.length === 1) return { ok: true, chat: row[0] };
   const asked = deEllipsised(want);
+  const number = typedNumber(want);
   const hits = candidates.filter(
     (c) =>
       nameMatches(c.name, c.chatId, asked) ||
       c.chatId.toLowerCase().startsWith(asked) ||
-      maskedOf(c.chatId) === asked,
+      maskedOf(c.chatId) === asked ||
+      chatRow(c).toLowerCase() === want ||
+      (number !== "" && c.chatId.endsWith(`${number}@s.whatsapp.net`)),
   );
   // A full jid wins outright: it is unique, so a caller who passed one has
   // already been unambiguous.
@@ -453,11 +478,9 @@ export function ambiguousChatMessage(raw: string, matches: ChatRef[]): string {
   // last four digits. Built masked at the point the string is created, not
   // scrubbed afterwards - a filter someone forgets to call is a real number
   // sitting in a transcript.
-  const rowList = matches.slice(0, AMBIGUOUS_LIST_LIMIT).map((m) => {
-    const isGroup = m.chatId.endsWith("@g.us");
-    const shown = isGroup ? groupAnchor(m.chatId) : maskNumber(m.chatId);
-    return `  - ${m.name} [${isGroup ? "group" : "DM"}] ${shown}`;
-  });
+  const rowList = matches
+    .slice(0, AMBIGUOUS_LIST_LIMIT)
+    .map((m) => `  - ${chatRow(m)}`);
   const rows = rowList.join("\n");
   const more = matches.length - AMBIGUOUS_LIST_LIMIT;
   const tail = more > 0 ? `\n  ...and ${more} more - narrow the name.` : "";
@@ -477,7 +500,7 @@ export function ambiguousChatMessage(raw: string, matches: ChatRef[]): string {
   // ASK, do not guess. A group id above is callable as-is; a DM's is masked, so
   // the way through is the owner saying which - "the group" or "the person" -
   // which is exactly how he said he would answer it.
-  return `"${want}" matches ${matches.length} chats. Ask which one is meant - name the group or the person - and use their answer to narrow the chat argument:\n${rows}${tail}${indistinguishable}`;
+  return `"${want}" matches ${matches.length} chats. Ask which one is meant - name the group or the person - then pass that row back as the chat argument, exactly as written after the dash:\n${rows}${tail}${indistinguishable}`;
 }
 
 export type ChatCount = {

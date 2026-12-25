@@ -7,7 +7,7 @@ routing table at the bottom before starting any non-trivial task.
 
 WhatsApp MCP Server plugin for Claude Code — connects WhatsApp as a messaging channel
 via the linked-device protocol (Baileys). Bidirectional messaging, media, voice
-transcription, access control, per-group AI personalities, cron tasks. Published on
+transcription, access control, read-all mode, per-group AI personalities, cron tasks. Published on
 claude.com/plugins.
 
 ## Tech Stack & Commands
@@ -19,7 +19,7 @@ claude.com/plugins.
   (2 connection payload fields are patched by `patch-baileys.mjs` via postinstall;
   rc12 brought the upstream message-spoofing and Noise initialization fixes; rc14
   is the first release whose spoofing guard still accepts the phone's own sync).
-- **Tests:** there IS a test suite — 26 `*.test.ts` files under `lib/` and
+- **Tests:** there IS a test suite — 42 `*.test.ts` files under `lib/` and
   `scripts/`, run with `bun test`. There is no `test` script in `package.json`;
   `bun test` finds them itself.
 - **Linting:** Trunk (prettier, markdownlint, shellcheck, shfmt, checkov, trufflehog).
@@ -78,9 +78,11 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
 - **`server.ts`** — the entire MCP server in one file (~5400 lines; re-check with
   `wc -l` rather than trusting this number). MCP tools exposed to Claude: `reply`,
   `send_poll`, `react`, `set_presence`, `download_attachment`, `edit_message`, `status`,
-  `unreplied`, `catch_up`, `list_groups`, `mark_read`.
+  `unreplied`, `catch_up`, `list_chats`, `list_groups`, `mark_read`.
   Also contains: access-control engine (DM policies `pairing`/`allowlist`/`disabled`,
-  group policies, pairing codes with 1-hour TTL, LID↔phone mapping), message pipeline
+  group policies, pairing codes with 1-hour TTL, LID↔phone mapping; `readAll` widens
+  what is stored and writable, never who is delivered: its messages stay a gate
+  "drop"), message pipeline
   (access gate → routing → mention detection → text/media extraction → optional
   transcription → 4096-char chunking in `length` or `newline` mode per
   `access.json`'s `chunkMode`), per-group personality loading, cron parser (reads the

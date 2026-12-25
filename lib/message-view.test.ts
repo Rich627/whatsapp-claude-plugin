@@ -12,6 +12,7 @@ import {
   takeUnseen,
   type ChatCount,
   chatDisplayName,
+  chatRow,
   resolveChat,
   DAY_MS,
   formatChatCounts,
@@ -1554,5 +1555,55 @@ describe("takeUnseen (wait_for_messages, one set per connection)", () => {
     expect(takeUnseen(seen, [])).toEqual([]);
     expect(seen.size).toBe(2);
     expect(takeUnseen(seen, [a, b])).toEqual([]);
+  });
+});
+
+describe("resolveChat takes back the row it listed", () => {
+  // Same name twice, same last four digits as someone else: neither the name
+  // nor the masked number is unique, the row as a whole is.
+  const amit = { chatId: "919800001234@s.whatsapp.net", name: "Amit" };
+  const office = { chatId: "919800005678@s.whatsapp.net", name: "Amit" };
+  const ravi = { chatId: "919700001234@s.whatsapp.net", name: "Ravi" };
+  const group = { chatId: "120363000000000001@g.us", name: "Amit's team" };
+  const all = [amit, office, ravi, group];
+
+  test("each listed row opens its own chat", () => {
+    const listed = resolveChat(all, "amit");
+    if (listed.ok) throw new Error("expected a question");
+    expect(listed.matches).toEqual([amit, office, group]);
+    const text = ambiguousChatMessage("amit", listed.matches);
+    for (const chat of listed.matches) {
+      expect(text).toContain(chatRow(chat));
+      expect(resolveChat(all, chatRow(chat))).toEqual({ ok: true, chat });
+    }
+  });
+
+  test("a row never carries a phone number", () => {
+    expect(chatRow(amit)).toBe("Amit [DM] •••••1234");
+  });
+
+  test("two chats with the same row are still a question", () => {
+    const twin = { chatId: "447700001234@s.whatsapp.net", name: "Amit" };
+    expect(resolveChat([amit, twin], chatRow(amit)).ok).toBe(false);
+  });
+});
+
+describe("resolveChat finds a DM by the number as people write it", () => {
+  const amit = { chatId: "919800001234@s.whatsapp.net", name: "Amit" };
+  const other = { chatId: "919812345678@s.whatsapp.net", name: "Ravi" };
+  const group = { chatId: "120363009800001234@g.us", name: "Team" };
+
+  test.each(["+91 98000 01234", "98000-01234", "9800001234", "(980) 0001234"])(
+    "%s",
+    (typed) => {
+      expect(resolveChat([amit, other, group], typed)).toEqual({
+        ok: true,
+        chat: amit,
+      });
+    },
+  );
+
+  test("too few digits to be a number is not one", () => {
+    expect(resolveChat([amit, other], "01234").ok).toBe(false);
   });
 });

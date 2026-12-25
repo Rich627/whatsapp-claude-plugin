@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { aesEncryptGCM, hmacSign, proto } from "@whiskeysockets/baileys";
 import {
   addPoll,
   candidatePairs,
@@ -17,40 +16,12 @@ import {
   voteText,
   type PollRecord,
 } from "./polls";
+import { sealVote } from "./seal-vote.fixture";
 
 const ME = "15550000001@s.whatsapp.net";
 const ME_LID = "111111111111111@lid";
 const VOTER = "15550000002@s.whatsapp.net";
 const VOTER_LID = "222222222222222@lid";
-
-// What a voter's phone does: seal the picked options' hashes with a key
-// derived from the poll's secret and the creator/voter jids as it sees them.
-function sealVote(
-  picked: string[],
-  ctx: { pollId: string; creator: string; voter: string; secret: Buffer },
-): proto.Message.IPollEncValue {
-  const sign = Buffer.concat([
-    Buffer.from(ctx.pollId),
-    Buffer.from(ctx.creator),
-    Buffer.from(ctx.voter),
-    Buffer.from("Poll Vote"),
-    new Uint8Array([1]),
-  ]);
-  const key = hmacSign(sign, hmacSign(ctx.secret, new Uint8Array(32)));
-  const iv = randomBytes(12);
-  const plain = proto.Message.PollVoteMessage.encode({
-    selectedOptions: picked.map(optionHash),
-  }).finish();
-  return {
-    encPayload: aesEncryptGCM(
-      plain,
-      key,
-      iv,
-      Buffer.from(`${ctx.pollId}\u0000${ctx.voter}`),
-    ),
-    encIv: iv,
-  };
-}
 
 function poll(overrides: Partial<PollRecord> = {}): PollRecord {
   return {

@@ -27,6 +27,7 @@ import makeWASocket, {
   getContentType,
   jidNormalizedUser,
   isLidUser,
+  extractMessageContent,
   normalizeMessageContent,
   type GroupMetadata,
   type WASocket,
@@ -121,6 +122,20 @@ import {
   processStartTime,
 } from "./lib/start-time";
 import { logContainsId } from "./lib/message-log-probe";
+import {
+  formatChatList,
+  indentLines,
+  leftOut,
+  localTime,
+  messageText,
+  messageType,
+  namesChat,
+  nameToGive,
+  olderPage,
+  READ_ONLY_NOTE,
+  readAllInstructions,
+  withoutRepeats,
+} from "./lib/read-all";
 import { groupGate } from "./lib/group-gate";
 import { ownerStamp, parsePermissionReply } from "./lib/owner";
 import {
@@ -137,6 +152,7 @@ import {
   DAY_MS,
   countAgedOut,
   formatChatCounts,
+  isFallbackName,
   resolveChat,
   updateAgedOut,
   isUsableLogEntry,
@@ -1264,6 +1280,10 @@ type Access = {
   ownerExplicit?: boolean;
   groups: Record<string, GroupPolicy>;
   pending: Record<string, PendingEntry>;
+  // Read-all: chats nobody allowlisted are kept text-only for catch_up and
+  // can be written to when the user asks, but never reach Claude on their
+  // own. See readAllOn.
+  readAll?: boolean;
   mentionPatterns?: string[];
   ackReaction?: string;
   replyToMode?: "off" | "first" | "all";
@@ -1350,6 +1370,7 @@ function readAccessFile(): Access {
       ownerExplicit: parsed.ownerExplicit === true ? true : undefined,
       groups: parsed.groups ?? {},
       pending: parsed.pending ?? {},
+      readAll: parsed.readAll === true ? true : undefined,
       mentionPatterns: parsed.mentionPatterns,
       ackReaction: parsed.ackReaction,
       replyToMode: parsed.replyToMode,
@@ -1388,6 +1409,45 @@ function loadAccess(): Access {
   return BOOT_ACCESS ?? readAccessFile();
 }
 
+/** Read-all is for the user's own linked account. A Cloud number is a public
+ *  business line, where "everyone who ever wrote in" is not the user's chat
+ *  list, so the setting does nothing there. */
+function readAllOn(access: Access): boolean {
+  return (
+    access.readAll === true &&
+    access.dmPolicy !== "disabled" &&
+    PROVIDER !== "cloud-api"
+  );
+}
+
+/** Read-all keeps this chat's messages: anything but statuses, channels and a
+ *  group the user opted out with `context: false`. */
+function readAllCovers(chat_id: string, access: Access): boolean {
+  return (
+    readAllOn(access) &&
+    !chat_id.endsWith("@broadcast") &&
+    !chat_id.endsWith("@newsletter") &&
+    access.groups[chat_id]?.context !== false
+  );
+}
+
+/** A chat the user really has: a group the account is in, someone they saved
+ *  on the phone, or anyone with a line on record. Read-all opens sending to
+ *  these and no further, so a number read out of a message does not become
+ *  reachable, nor a public status or a channel. A self-chosen name (.notify)
+ *  is not "saved": anyone can call themself anything. */
+function isKnownChat(chat_id: string): boolean {
+  if (chat_id.endsWith("@g.us")) {
+    if (Object.hasOwn(groupsMeta, chat_id)) return true;
+  } else {
+    if (!chat_id.endsWith("@s.whatsapp.net") && !isLidUser(chat_id))
+      return false;
+    reloadContactsMap(); // `access forget` edits it from outside
+    if (contactsMap[contactKey(chat_id)]?.name) return true;
+  }
+  return getRecentByChat().has(chatKeyer()(chat_id));
+}
+
 function assertAllowedChat(chat_id: string): void {
   const access = loadAccess();
   if (isAllowedJid(chat_id, access.allowFrom)) return;
@@ -1397,6 +1457,12 @@ function assertAllowedChat(chat_id: string): void {
   // downstream re-checks the allowlist — send-time failure for such a jid is
   // luck, not a guarantee.
   if (Object.hasOwn(access.groups, chat_id)) return;
+  if (readAllOn(access)) {
+    if (isKnownChat(chat_id)) return;
+    throw new Error(
+      `${chat_id} is not a chat this account has: with read-all on, messages can go to a joined group, a contact saved on the phone, or someone with messages on record. Find the chat_id with catch_up chat="<name>", or ask the user to save the contact first.`,
+    );
+  }
   throw new Error(
     `chat ${chat_id} is not allowlisted — add via /whatsapp-channel:access`,
   );
@@ -1515,6 +1581,16 @@ function reloadContactsMap(): void {
 // would use, or it's silently unfindable there.
 function contactKey(jid: string): string {
   return jidNormalizedUser(resolveToPhone(jid));
+}
+
+/** How a stored line's chat is keyed wherever lines are grouped or compared.
+ *  WhatsApp names one DM by phone in one message and by @lid in the next, and
+ *  read-all puts both sides of every chat together, so there the two forms
+ *  have to be one chat. Off: the id exactly as stored, as always. */
+function chatKeyer(access: Access = loadAccess()): (chatId: string) => string {
+  if (!readAllOn(access)) return (chatId) => chatId;
+  return (chatId) =>
+    chatId.endsWith("@g.us") ? chatId : contactKey(chatId) || chatId;
 }
 
 // ─── Outbound mentions ──────────────────────────────────────────────
@@ -1997,8 +2073,16 @@ function pruneExpired(a: Access): boolean {
 
 type GateResult =
   | { action: "deliver"; access: Access }
-  | { action: "drop"; reason?: "no-mention"; keepContext?: boolean }
+  | {
+      action: "drop";
+      reason?: "no-mention" | "read-only";
+      keepContext?: boolean;
+    }
   | { action: "pair"; code: string; isResend: boolean };
+
+// Still a drop: read-all widens what is KEPT, never what is delivered, so
+// everything that acts on a message stays behind "deliver" as before.
+const READ_ONLY: GateResult = { action: "drop", reason: "read-only" };
 
 function gate(
   remoteJid: string,
@@ -2019,6 +2103,9 @@ function gate(
     // DM
     if (isAllowedJid(senderJid, access.allowFrom))
       return { action: "deliver", access };
+    // Ahead of pairing: with every chat readable, "Pairing required" would go
+    // out to the user's own friends.
+    if (readAllOn(access)) return READ_ONLY;
     if (access.dmPolicy === "allowlist") return { action: "drop" };
     // Cloud: the business number is public, so pairing is never offered to
     // whoever writes in - connect auto-locks the policy, and this covers a
@@ -2057,14 +2144,18 @@ function gate(
 
   // Group
   const policy = access.groups[remoteJid];
-  if (!policy) return { action: "drop" };
+  if (!policy) return readAllOn(access) ? READ_ONLY : { action: "drop" };
   const result = groupGate(
     policy,
     senderJid,
     () => isMentioned(text, mentionedJids, access.mentionPatterns),
     isAllowedJid,
   );
-  return result.action === "deliver" ? { action: "deliver", access } : result;
+  if (result.action === "deliver") return { action: "deliver", access };
+  // The group's allowFrom decides who may wake the agent there. The user can
+  // still read the others, unless they opted the whole group out.
+  if (!result.reason && readAllCovers(remoteJid, access)) return READ_ONLY;
+  return result;
 }
 
 function isMentioned(
@@ -2496,6 +2587,9 @@ interface MessageLogEntry {
    *  not mention us). Never routed, never notified, never unreplied.
    *  Absent = routed, today's meaning. */
   routed?: false;
+  /** On record only because read-all was on: nobody had allowlisted the chat.
+   *  Once read-all is off, nor is this line shown (see getRecentByChat). */
+  readAll?: true;
   image_path?: string;
   attachment_kind?: string;
   group_name?: string;
@@ -2542,9 +2636,37 @@ function persistEdit(
   }
 }
 
+/** Every message id the log knows, a multi-part reply's later parts included.
+ *  Read-all only, and held in memory: with every chat coming in, probing the
+ *  file per message (messageAlreadyLogged) would read all of it each time.
+ *  Only the server holding the WhatsApp connection writes the log, so
+ *  connectWhatsApp drops this: another one may have held it meanwhile. */
+let idsOnRecord: Set<string> | undefined;
+function loggedIds(): Set<string> {
+  if (idsOnRecord) return idsOnRecord;
+  const ids = new Set<string>();
+  if (existsSync(MESSAGE_LOG))
+    for (const line of readFileSync(MESSAGE_LOG, "utf8").split("\n")) {
+      try {
+        const entry = JSON.parse(line) as MessageLogEntry;
+        ids.add(entry.id);
+        for (const id of Object.keys(entry.parts ?? {})) ids.add(id);
+      } catch {}
+    }
+  return (idsOnRecord = ids);
+}
+
+function logLine(entry: MessageLogEntry, access: Access): string {
+  const marked = isReadOnlyChat(entry.chat_id, access)
+    ? { ...entry, readAll: true }
+    : entry;
+  return JSON.stringify(marked) + "\n";
+}
+
 function persistMessage(entry: MessageLogEntry): void {
+  idsOnRecord?.add(entry.id);
   try {
-    appendFileSync(MESSAGE_LOG, JSON.stringify(entry) + "\n");
+    appendFileSync(MESSAGE_LOG, logLine(entry, loadAccess()));
   } catch (err) {
     logDiag(`${LOG_PREFIX}: failed to persist message: ${err}\n`);
   }
@@ -2562,12 +2684,18 @@ function markReplied(chat_id: string, onlyIds?: ReadonlySet<string>): void {
   try {
     if (!existsSync(MESSAGE_LOG)) return;
     const lines = readFileSync(MESSAGE_LOG, "utf8").split("\n").filter(Boolean);
+    const keyOf = chatKeyer();
+    let changed = false;
     const updated = lines.map((line) => {
+      // Most lines, once read-all stores every chat. A quote inside a message
+      // is escaped, so this only ever matches the field itself.
+      if (line.includes('"replied":true')) return line;
       try {
         const entry = JSON.parse(line) as MessageLogEntry;
         if (onlyIds && !onlyIds.has(entry.id)) return line;
-        if (entry.chat_id === chat_id && !entry.replied) {
+        if (keyOf(entry.chat_id) === keyOf(chat_id) && !entry.replied) {
           entry.replied = true;
+          changed = true;
           return JSON.stringify(entry);
         }
         return line;
@@ -2575,7 +2703,7 @@ function markReplied(chat_id: string, onlyIds?: ReadonlySet<string>): void {
         return line;
       }
     });
-    writeFileSync(MESSAGE_LOG, updated.join("\n") + "\n");
+    if (changed) writeFileSync(MESSAGE_LOG, updated.join("\n") + "\n");
   } catch (err) {
     logDiag(`${LOG_PREFIX}: failed to mark replied: ${err}\n`);
   }
@@ -2661,6 +2789,11 @@ function formatMessages(entries: MessageLogEntry[]): string {
   return `(showing the newest ${MAX_CATCH_UP_LIMIT}; ${hidden} older waiting message(s) not shown. This ceiling applies per call, after any chat_id filter - so unreplied chat_id="<jid>" shows one chat in full unless that chat alone holds more than ${MAX_CATCH_UP_LIMIT}; for that, use catch_up chat="<the chat>" limit=${MAX_CATCH_UP_LIMIT})\n\n${body}`;
 }
 
+function unrepliedIn(chat_id: string): MessageLogEntry[] {
+  const keyOf = chatKeyer();
+  return getUnreplied().filter((m) => keyOf(m.chat_id) === keyOf(chat_id));
+}
+
 function getUnreplied(): MessageLogEntry[] {
   try {
     if (!existsSync(MESSAGE_LOG)) return [];
@@ -2694,6 +2827,18 @@ function getUnreplied(): MessageLogEntry[] {
  *  `wait_for_messages` by the same number for the same reason - one ceiling,
  *  not one per reader. */
 const MAX_CATCH_UP_LIMIT = 100;
+const LIST_CHATS_DEFAULT = 30;
+/** catch_up's default for one chat with read-all on: there it answers "what did
+ *  they say?", where the few lines that remind an agent of its own
+ *  conversation are not enough. */
+const READ_ALL_LIMIT = 30;
+
+/** `entries` is the window catch_up shows, `all` every line of the chat. */
+type ChatLines = {
+  entries: MessageLogEntry[];
+  all: MessageLogEntry[];
+  unreplied: number;
+};
 
 /** Per chat: every line still awaiting a reply, plus ~`limit` of recent
  *  context from each side, chronological — for catch_up. The `limit` cap on
@@ -2701,16 +2846,14 @@ const MAX_CATCH_UP_LIMIT = 100;
  *  lib/message-view.ts); how long a line lives at all is keepLogLine's
  *  decision, enforced by pruneMessageLog, not here. Waiting lines are capped by
  *  `limit` like everything else — they simply get the slots first. */
-function getRecentByChat(
-  limit = RECENT_LIMIT,
-): Map<string, { entries: MessageLogEntry[]; unreplied: number }> {
-  const byChat = new Map<
-    string,
-    { entries: MessageLogEntry[]; unreplied: number }
-  >();
+function getRecentByChat(limit = RECENT_LIMIT): Map<string, ChatLines> {
+  const byChat = new Map<string, ChatLines>();
   try {
     if (!existsSync(MESSAGE_LOG)) return byChat;
     const lines = readFileSync(MESSAGE_LOG, "utf8").split("\n").filter(Boolean);
+    const access = loadAccess();
+    const readAll = readAllOn(access);
+    const keyOf = chatKeyer(access);
     for (const line of lines) {
       try {
         const entry = JSON.parse(line) as MessageLogEntry;
@@ -2728,23 +2871,120 @@ function getRecentByChat(
         // error surfaced. Guarding the field once, where every caller routes
         // through, is the fix - not defensive code at each `.ts` use.
         if (!isUsableLogEntry(entry)) continue;
-        let bucket = byChat.get(entry.chat_id);
+        // Turning read-all off has to end the reading at once, not when the
+        // lines age out.
+        if (entry.readAll && !readAll && !isAllowlisted(entry.chat_id, access))
+          continue;
+        const chatId = keyOf(entry.chat_id);
+        let bucket = byChat.get(chatId);
         if (!bucket) {
-          bucket = { entries: [], unreplied: 0 };
-          byChat.set(entry.chat_id, bucket);
+          bucket = { entries: [], all: [], unreplied: 0 };
+          byChat.set(chatId, bucket);
         }
-        bucket.entries.push(entry);
+        bucket.all.push(entry);
         if (awaitingReply(entry)) bucket.unreplied++;
       } catch {}
     }
     for (const bucket of byChat.values()) {
+      if (readAll) bucket.all = withoutRepeats(bucket.all, contactKey);
+      bucket.all.sort(byTs); // the log is only roughly in order
       // catchUpWindow, NOT recentBothSides: the window must hold every line
       // `unreplied` counted, or a counted mention is invisible in the only
       // view that shows text. See lib/message-view.ts for the invariant.
-      bucket.entries = catchUpWindow(bucket.entries, limit);
+      bucket.entries = catchUpWindow(bucket.all, limit);
     }
   } catch {}
   return byChat;
+}
+
+/** The name a chat is listed and found under. Read-all prefers what the user
+ *  calls it - the name saved on the phone, the group's current subject - over
+ *  whatever the stored lines carried, and it has names for chats with no
+ *  lines at all. */
+function chatName(
+  chatId: string,
+  entries: MessageLogEntry[],
+  access: Access,
+): string {
+  const recorded = chatDisplayName(entries, chatId);
+  if (readAllOn(access)) {
+    if (ownJid && contactKey(chatId) === jidNormalizedUser(ownJid))
+      return `${ownerDisplayName()} (you)`;
+    if (!chatId.endsWith("@g.us"))
+      return personName(
+        chatId,
+        isFallbackName(recorded, chatId) ? undefined : recorded,
+      );
+    const subject = groupNameCache[chatId] ?? groupsMeta[chatId]?.name;
+    // groups-meta falls back to the id itself for a group it only knows from
+    // an archive flag, and to "(no name)"; chatDisplayName does better.
+    if (subject && subject !== chatId && subject !== "(no name)")
+      return oneLine(subject);
+  }
+  return recorded;
+}
+
+/** A person the way WhatsApp itself shows them: the name the user saved, else
+ *  "~" and the one they chose for themself, else their masked number. The ~
+ *  is not decoration: anyone can call themself "Mum". */
+function personName(jid: string, pushed: string | undefined): string {
+  const contact = contactsMap[contactKey(jid)];
+  const saved = oneLine(safeName(contact?.name) ?? "");
+  if (saved) return saved;
+  for (const chosen of [pushed, contact?.notify]) {
+    const name = oneLine(safeName(chosen) ?? "");
+    if (name && !looksLikeNumber(name)) return `~${name}`;
+  }
+  return maskNumber(resolveToPhone(jid));
+}
+
+/** Every chat the `chat` argument can name. Read-all adds the ones with
+ *  nothing on record yet, saved contacts and joined groups, because writing
+ *  to someone starts with finding them. */
+function chatRefs(byChat: Map<string, ChatLines>, access: Access): ChatRef[] {
+  const ids = new Set(byChat.keys());
+  if (readAllOn(access)) {
+    for (const [jid, contact] of Object.entries(contactsMap))
+      if (contact.name) ids.add(contactKey(jid));
+    for (const jid of Object.keys(groupsMeta)) ids.add(jid);
+  }
+  return [...ids].map((chatId) => ({
+    chatId,
+    name: chatName(chatId, byChat.get(chatId)?.all ?? [], access),
+  }));
+}
+
+/** A send outside the allowlist has to say by NAME who it goes to. That puts a
+ *  name, not an id, in front of the user where they approve the call, and a
+ *  chat_id picked up from the wrong chat sends nothing. In an allowlisted chat
+ *  the name may be left out, but a wrong one is the same mix-up. */
+function assertRecipientNamed(chat_id: string, to: unknown): void {
+  const access = loadAccess();
+  if (!readAllOn(access)) return;
+  const said = String(to ?? "").trim();
+  if (!said && !isReadOnlyChat(chat_id, access)) return;
+  const chatId = chatKeyer(access)(chat_id);
+  const byChat = getRecentByChat();
+  const chats = chatRefs(byChat, access);
+  const name = chatName(chatId, byChat.get(chatId)?.all ?? [], access);
+  if (said && namesChat(said, { chatId, name }, chats)) return;
+  const right = nameToGive({ chatId, name }, chats);
+  throw new Error(
+    said
+      ? `Nothing was sent: ${chat_id} is "${right}", not "${said}". If that is the chat the user means, show them this exact name with the text, and once they say yes pass it as \`to\`. If not, find the right one with catch_up.`
+      : `Nothing was sent: this chat is not allowlisted, so \`to\` must name it: "${right}". Send only after the user has seen the exact text and that name, and said yes.`,
+  );
+}
+
+function isAllowlisted(chatId: string, access: Access): boolean {
+  return chatId.endsWith("@g.us")
+    ? Object.hasOwn(access.groups, chatId)
+    : isAllowedJid(chatId, access.allowFrom);
+}
+
+/** Readable only because of read-all: nobody allowlisted this chat. */
+function isReadOnlyChat(chatId: string, access: Access): boolean {
+  return readAllOn(access) && !isAllowlisted(chatId, access);
 }
 
 /** Drop sent ids older than 24h and rebuild the in-memory set from what is
@@ -2807,6 +3047,10 @@ function pruneStrangerCaches(): void {
       lidKeep.add(contactKey(p.senderId));
       lidKeep.add(contactKey(p.chatId));
     }
+    // With read-all on, whoever has a chat on record: without the mapping one
+    // person's @lid lines and phone lines fall apart into two chats.
+    if (readAllOn(access))
+      for (const chatId of getRecentByChat().keys()) lidKeep.add(chatId);
     // dmActivity and contactsMap are only half a reprieve when contact caching
     // is off: nothing persists them (their savers return early) and nothing
     // ages them (pruneStrangers is skipped above), so they are whatever this
@@ -2976,6 +3220,7 @@ function pruneMessageLog(): void {
     const newestKept = new Map<string, number>();
     const stillWaiting = new Set<string>();
     const accessForAging = loadAccess();
+    const keyOf = chatKeyer(accessForAging); // the key catch_up lists it under
     const addressedOwner = (chatId: string): boolean =>
       !chatId.endsWith("@g.us") ||
       accessForAging.groups[chatId]?.requireMention === true;
@@ -3016,9 +3261,9 @@ function pruneMessageLog(): void {
         awaitingReply(entry) &&
         addressedOwner(entry.chat_id)
       )
-        missed.add(agedOutKey(entry.chat_id));
+        missed.add(agedOutKey(keyOf(entry.chat_id)));
       if (keep) {
-        const k = agedOutKey(entry.chat_id);
+        const k = agedOutKey(keyOf(entry.chat_id));
         // ONLY AN OUTBOUND LINE COUNTS AS "the owner dealt with it". Tracking
         // the newest surviving line of ANY kind made this feature dead in
         // exactly the case it exists for: in a mention-gated group, unaddressed
@@ -3107,6 +3352,8 @@ const typing = new TypingIndicator(
   { refreshMs: TYPING_REFRESH_MS, maxMs: TYPING_LOOP_MS },
 );
 
+const startsWithReadAll = readAllOn(loadAccess());
+
 const mcp = new Server(
   { name: SERVER_NAME, version: "1.0.0" },
   {
@@ -3139,6 +3386,11 @@ const mcp = new Server(
           ]
         : []),
       "",
+      // Ahead of the rest, which Claude Code cuts off at 4,096 characters:
+      // these are the rules for text from people nobody approved.
+      ...(startsWithReadAll
+        ? [...readAllInstructions(LOG_TTL_MS / DAY_MS), ""]
+        : []),
       ...(AUTO_NOTIFY
         ? [
             'Notifications are on by default (set WHATSAPP_QUIET=1 to turn them off for this terminal). When a channel notification with chat_id="system" and user_id="system" arrives — a role change (this terminal becoming primary/secondary, or losing/regaining the primary connection) or a pairing code — tell the user about it right away rather than waiting for your next natural reply. For an ordinary inbound message notification, also tell the user it arrived immediately rather than silently queuing it for later.',
@@ -3157,8 +3409,12 @@ const mcp = new Server(
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
       "",
-      "WhatsApp exposes no history or search API — you only see messages as they arrive. If you need earlier context, ask the user to paste it or summarize.",
-      "",
+      ...(startsWithReadAll
+        ? []
+        : [
+            "WhatsApp exposes no history or search API — you only see messages as they arrive. If you need earlier context, ask the user to paste it or summarize.",
+            "",
+          ]),
       "== Per-Group Personality & Context Isolation ==",
       "CRITICAL: Each WhatsApp group is a completely independent conversation context. You MUST treat messages from different chat_ids as entirely separate conversations with separate identities, knowledge, and personalities. NEVER let context from one group leak into another. When you receive a message, check the chat_id — if it differs from the previous message, mentally reset and switch to that group's context entirely.",
       "",
@@ -3475,11 +3731,16 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               destructiveHint: false,
             },
             description:
-              "Reply on WhatsApp. Pass chat_id from the inbound message. Optionally pass reply_to (message_id) for quoting, mentions (to @-tag people) and files (absolute paths) to attach images, audio, voice notes or documents.",
+              "Send a message on WhatsApp: a reply to an inbound one, or a new one the user asked for. Pass chat_id from the inbound message, or from catch_up's header. In a chat that is not allowlisted, send only what the user has seen and approved in this session. Optionally pass reply_to (message_id) for quoting, mentions (to @-tag people) and files (absolute paths) to attach images, audio, voice notes or documents.",
             inputSchema: {
               type: "object",
               properties: {
                 chat_id: { type: "string" },
+                to: {
+                  type: "string",
+                  description:
+                    "Who this goes to, exactly as catch_up shows the name, a leading ~ included. Required for a chat that is not allowlisted (possible with read-all on): it is what the user sees when they approve the call. A name that is not this chat's, or that two chats have, sends nothing.",
+                },
                 text: { type: "string" },
                 reply_to: {
                   type: "string",
@@ -3518,6 +3779,11 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                     type: "object",
                     properties: {
                       chat_id: { type: "string" },
+                      to: {
+                        type: "string",
+                        description:
+                          "Who this goes to, exactly as catch_up shows the name. Required for a chat that is not allowlisted, as in reply.",
+                      },
                       question: {
                         type: "string",
                         description: "Up to 255 characters.",
@@ -3695,7 +3961,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               destructiveHint: false,
             },
             description:
-              'Recover conversation context. Pass `chat` (a chat_id, or part of a group or contact name, case-insensitive) to get ONE chat - do this before drafting a message to someone, so the room is in view without dumping every chat. Without `chat`: COUNTS ONLY - one line per chat that has something waiting, showing the chat name, a WhatsApp-style `@` when it is a mention-gated group (so a waiting message there is one that actually addressed you), and how many are unreplied. NO MESSAGE TEXT at all, and a chat with recent traffic but nothing unreplied is left out rather than listed as 0. Sorted most-unreplied first. Name a chat to read anything. Either way you also get the open (unchecked) items from ~/.whatsapp-channel/tasks.md. With `chat`: EVERY message still awaiting a reply in that chat, plus recent context in BOTH directions (sender name for incoming, the label You for a reply this agent sent, and the real name of the owner for a message they typed on their phone), for lines still in the log (7 days by default, every line alike - WHATSAPP_MESSAGE_TTL_DAYS changes it). Whatever the count said is waiting, this shows, up to the window size - and if more are waiting than fit, the header says exactly how many. Read that number before you answer: replying marks every unreplied message in that chat answered, including any this view did not render. If `chat` matches more than one chat you get the matches instead - each with a group/DM marker and a handle (a group id, or a masked number like 5 dots then the last 4 digits). Ask the user which one they mean, then pass that handle back as `chat`; it is accepted verbatim. Call this on session start, right after status. When you take on a multi-step task from a chat, append a line to tasks.md ("- [ ] [YYYY-MM-DD HH:MM] [chat] task — progress note"), keep the progress note updated as you work, and flip it to "- [x]" when done, so a future session can resume it after a crash.',
+              'Read WhatsApp chats. Pass `chat` (a chat_id, or part of a group or contact name, case-insensitive) to get ONE chat - do this before drafting a message to someone, so the room is in view without dumping every chat. With read-all on, any chat of the account will do, even one with no messages yet. Without `chat`: COUNTS ONLY - one line per chat that has something waiting, showing the chat name, a WhatsApp-style `@` when it is a mention-gated group (so a waiting message there is one that actually addressed you), and how many are unreplied. NO MESSAGE TEXT at all, and a chat with recent traffic but nothing unreplied is left out rather than listed as 0. Sorted most-unreplied first. Name a chat to read anything. Either way you also get the open (unchecked) items from ~/.whatsapp-channel/tasks.md. With `chat`: EVERY message still awaiting a reply in that chat, plus recent context in BOTH directions (sender name for incoming, the label You for a reply this agent sent, and the real name of the owner for a message they typed on their phone), for lines still in the log (7 days by default, every line alike - WHATSAPP_MESSAGE_TTL_DAYS changes it). Whatever the count said is waiting, this shows, up to the window size - and if more are waiting than fit, the header says exactly how many. Read that number before you answer: replying marks every unreplied message in that chat answered, including any this view did not render. If `chat` matches more than one chat you get the matches instead - each with a group/DM marker and a handle (a group id, or a masked number like 5 dots then the last 4 digits). Ask the user which one they mean, then pass that handle back as `chat`; it is accepted verbatim. Call this on session start, right after status. When you take on a multi-step task from a chat, append a line to tasks.md ("- [ ] [YYYY-MM-DD HH:MM] [chat] task — progress note"), keep the progress note updated as you work, and flip it to "- [x]" when done, so a future session can resume it after a crash.',
             inputSchema: {
               type: "object",
               properties: {
@@ -3706,7 +3972,31 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                 },
                 limit: {
                   type: "number",
-                  description: `Optional: how many recent CONTEXT lines to show from each side (default ${RECENT_LIMIT}, max ${MAX_CATCH_UP_LIMIT}). Waiting messages fill this window before ordinary chatter does, so what the count is about is always what you see first; raise it when you want more of the surrounding conversation.`,
+                  description: `Optional: how many recent CONTEXT lines to show from each side (default ${RECENT_LIMIT}, or ${READ_ALL_LIMIT} with read-all on; max ${MAX_CATCH_UP_LIMIT}). Waiting messages fill this window before ordinary chatter does, so what the count is about is always what you see first; raise it when you want more of the surrounding conversation.`,
+                },
+                before: {
+                  type: "string",
+                  description:
+                    "Optional, with `chat`: read further back. Only lines older than this time are shown, the newest `limit` of them, both sides together. Use the value the previous call gave, or any ISO time.",
+                },
+              },
+            },
+          },
+          {
+            name: "list_chats",
+            annotations: {
+              title: "List recent WhatsApp chats",
+              readOnlyHint: true,
+              destructiveHint: false,
+            },
+            description:
+              'List the chats with messages on record, newest first: name, group or DM, how many came in since the user last wrote there, and when the last one was. No message text. Use it for "what\'s new on WhatsApp" or to find the chat the user means, then read one with catch_up. Covers every chat when the user turned read-all on, otherwise only the allowlisted ones.',
+            inputSchema: {
+              type: "object",
+              properties: {
+                limit: {
+                  type: "number",
+                  description: `Optional: how many chats to list (default ${LIST_CHATS_DEFAULT}, max ${MAX_CATCH_UP_LIMIT}).`,
                 },
               },
             },
@@ -3718,7 +4008,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               readOnlyHint: true,
               destructiveHint: false,
             },
-            description: `List the allowlisted WhatsApp groups this account is a member of, with each group's name and JID and whether roster access (member names, needed for @all) is granted. Groups that are not allowlisted are not shown; the user adds one with /whatsapp-channel:access review. Read-only: does not change access. Also refreshes the on-disk group name/count cache that the access wizard reads from.`,
+            description: `List the allowlisted WhatsApp groups this account is a member of, with each group's name and JID and whether roster access (member names, needed for @all) is granted. Groups that are not allowlisted are not shown, unless the user turned read-all on; the user adds one with /whatsapp-channel:access review. Read-only: does not change access. Also refreshes the on-disk group name/count cache that the access wizard reads from.`,
             inputSchema: {
               type: "object",
               properties: {},
@@ -3874,6 +4164,7 @@ const handleToolCall = async (
         // groupMetadata() fetch below, and that must never run for a chat
         // this call isn't even allowed to send to.
         assertAllowedChat(chat_id);
+        assertRecipientNamed(chat_id, args.to);
         if (!sock) throw new Error("WhatsApp not connected");
         if (sock instanceof CloudApiSocket && rawMentions.length)
           throw new Error(
@@ -3884,11 +4175,7 @@ const handleToolCall = async (
         // see markReplied. Anything that lands in this chat from here on is
         // NOT covered by this reply and must stay unreplied.
         const typingMark = typing.generation();
-        const repliedIds = new Set(
-          getUnreplied()
-            .filter((m) => m.chat_id === chat_id)
-            .map((m) => m.id),
-        );
+        const repliedIds = new Set(unrepliedIn(chat_id).map((m) => m.id));
 
         let mentionJids = normalizeMentionJids(
           rawMentions.filter((m) => !isAllToken(m)),
@@ -4167,16 +4454,13 @@ const handleToolCall = async (
           );
         const chat_id = String(args.chat_id ?? "");
         assertAllowedChat(chat_id);
+        assertRecipientNamed(chat_id, args.to);
         const spec = pollSpec(args.question, args.options, args.multiple);
         if (!sock) throw new Error("WhatsApp not connected");
         // Snapshot before the await, same as `reply`: a poll answers what was
         // waiting when it was sent, not what lands while it is in flight.
         const typingMark = typing.generation();
-        const pollRepliedIds = new Set(
-          getUnreplied()
-            .filter((m) => m.chat_id === chat_id)
-            .map((m) => m.id),
-        );
+        const pollRepliedIds = new Set(unrepliedIn(chat_id).map((m) => m.id));
         // Generated here rather than left to Baileys, so the secret every
         // vote is sealed with is known before the send, whatever the returned
         // message does or does not carry.
@@ -4227,7 +4511,11 @@ const handleToolCall = async (
           content: [
             {
               type: "text",
-              text: `poll sent (id: ${pollId}). Votes arrive as [Poll vote] messages.`,
+              text: `poll sent (id: ${pollId}). ${
+                isReadOnlyChat(chat_id, loadAccess())
+                  ? "This chat is not allowlisted, so votes are kept for reading only: catch_up shows them."
+                  : "Votes arrive as [Poll vote] messages."
+              }`,
             },
           ],
         };
@@ -4383,6 +4671,10 @@ const handleToolCall = async (
           lines.push(`Connected as ${ownJid}`);
           const access = loadAccess();
           lines.push(`DM policy: ${access.dmPolicy}`);
+          if (readAllOn(access))
+            lines.push(
+              "Read-all: on - every chat can be read, and written to when the user asks; only allowlisted chats reach this session by themselves",
+            );
           lines.push(`Allowed contacts: ${access.allowFrom.length}`);
           const groupCount = Object.keys(access.groups).length;
           if (groupCount > 0) {
@@ -4428,9 +4720,7 @@ const handleToolCall = async (
 
       case "unreplied": {
         const filterChat = args.chat_id as string | undefined;
-        let unreplied = getUnreplied();
-        if (filterChat)
-          unreplied = unreplied.filter((m) => m.chat_id === filterChat);
+        const unreplied = filterChat ? unrepliedIn(filterChat) : getUnreplied();
         if (unreplied.length === 0) {
           return {
             content: [{ type: "text", text: "No unreplied messages." }],
@@ -4477,7 +4767,15 @@ const handleToolCall = async (
                 Math.max(RECENT_LIMIT, Math.floor(rawLimit)),
                 MAX_CATCH_UP_LIMIT,
               )
-            : RECENT_LIMIT;
+            : args.chat && readAllOn(loadAccess())
+              ? READ_ALL_LIMIT
+              : RECENT_LIMIT;
+        const cursor = String(args.before ?? "").trim();
+        if (cursor && !Number.isFinite(Date.parse(cursor)))
+          throw new Error(
+            `before must be a time as shown in the lines, like 2026-01-31T18:00:00.000Z, not "${cursor}"`,
+          );
+        const before = cursor && new Date(cursor).toISOString();
         const byChat = getRecentByChat(limit);
         const sections: string[] = [];
         const owner = ownerDisplayName();
@@ -4490,7 +4788,8 @@ const handleToolCall = async (
         // appears in exactly one place - when a chat is named - so opening a
         // session no longer reads every letter in the mailbox aloud.
         const counts: ChatCount[] = [];
-        const access = want ? null : loadAccess();
+        const access = loadAccess();
+        const readAll = readAllOn(access);
         // UNIQUENESS, not a length floor. Resolved up front over every chat, so
         // an ambiguous `chat` asks which one is meant instead of printing
         // several rooms' full text - the owner's Q5 answer, and the only thing
@@ -4500,17 +4799,21 @@ const handleToolCall = async (
         let chosen: ChatRef | null = null;
         let ambiguous = "";
         if (want) {
-          const refs: ChatRef[] = [...byChat].map(([chatId, { entries }]) => ({
-            chatId,
-            name: chatDisplayName(entries, chatId),
-          }));
-          const hit = resolveChat(refs, want);
+          const hit = resolveChat(
+            chatRefs(byChat, access),
+            isLidUser(want) ? chatKeyer(access)(want) : want,
+          );
           if (hit.ok) chosen = hit.chat;
           else if (hit.matches.length)
             ambiguous = ambiguousChatMessage(want, hit.matches);
         }
-        for (const [chatId, { entries, unreplied }] of byChat) {
-          const name = chatDisplayName(entries, chatId);
+        // Found by name with nothing on record: still worth its header, which
+        // carries the chat_id reply needs.
+        if (chosen && !byChat.has(chosen.chatId))
+          byChat.set(chosen.chatId, { entries: [], all: [], unreplied: 0 });
+        for (const [chatId, { entries: recent, all, unreplied }] of byChat) {
+          const entries = before ? olderPage(all, limit, before) : recent;
+          const name = chatName(chatId, all, access);
           if (!want) {
             // A listed chat always has unreplied > 0, and unreplied only ever
             // counts ROUTED inbound lines, so in a mention-gated group a
@@ -4521,7 +4824,7 @@ const handleToolCall = async (
               unreplied,
               mentionGated:
                 chatId.endsWith("@g.us") &&
-                access?.groups[chatId]?.requireMention === true,
+                access.groups[chatId]?.requireMention === true,
             });
             continue;
           }
@@ -4540,7 +4843,17 @@ const handleToolCall = async (
           // dead end.
           const shown = entries.filter((e) => awaitingReply(e)).length;
           const hidden = unreplied > shown ? unreplied - shown : 0;
+          const older =
+            before || readAll
+              ? leftOut(
+                  before ? all.filter((e) => e.ts < before) : all,
+                  entries,
+                )
+              : undefined;
+          const readOnly = isReadOnlyChat(chatId, access);
           const header = `=== ${name} (chat_id=${chatId})${
+            readOnly ? ` — ${READ_ONLY_NOTE}` : ""
+          }${
             unreplied
               ? ` — ${unreplied} unreplied` +
                 (hidden
@@ -4549,14 +4862,47 @@ const handleToolCall = async (
               : ""
           } ===`;
           const lines = entries.map((e) => {
-            const view = renderLogEntry(e, owner);
+            const inbound = (e.direction ?? "in") === "in";
+            const view = renderLogEntry(
+              readAll
+                ? {
+                    ...e,
+                    user: inbound ? personName(e.user_id, e.user) : e.user,
+                    text: indentLines(e.text ?? ""),
+                    // "(not addressed to Claude)" is about unmentioned group
+                    // chatter: a DM has none, and a read-only chat's header
+                    // has said it for every line.
+                    routed:
+                      readOnly || !chatId.endsWith("@g.us")
+                        ? undefined
+                        : e.routed,
+                  }
+                : e,
+              owner,
+            );
+            // Ahead of the name, where no name can fake it: anyone can call
+            // themself what the user is called.
+            const side = readAll ? (inbound ? "← " : "→ ") : "";
             const extras =
               (e.image_path ? ` (image: ${e.image_path})` : "") +
               (e.attachment_kind
-                ? ` (${e.attachment_kind} attachment, message_id=${e.id})`
+                ? ` (${e.attachment_kind} attachment, message_id=${oneLine(e.id)})`
                 : "");
-            return `[${e.ts}] ${view.who}: ${view.text}${extras}`;
+            const time = readAll ? localTime(e.ts) : e.ts;
+            return `[${time}] ${side}${view.who}: ${view.text}${extras}`;
           });
+          if (!lines.length)
+            lines.push(
+              `No messages on record${before ? " before that time" : ""}. The log keeps ${LOG_TTL_MS / DAY_MS} days.`,
+            );
+          else {
+            if (older)
+              lines.unshift(
+                `(${older.count} older on record. To read on: the same call with before="${older.before}")`,
+              );
+            if (readAll)
+              lines.unshift("(← received, → sent from the user's account)");
+          }
           sections.push([header, ...lines].join("\n"));
         }
         const countsText = want ? "" : formatChatCounts(counts);
@@ -4598,6 +4944,10 @@ const handleToolCall = async (
             countAgedOut(loadAgedOut(), visible),
             LOG_TTL_MS / DAY_MS,
           );
+          // The counts above are only what waits for Claude. With read-all on
+          // most chats never do, so say they are there.
+          if (readAll && byChat.size)
+            text += `\n\n${byChat.size} chat${byChat.size === 1 ? " has" : "s have"} messages on record (read-all is on). When the user asks about their WhatsApp, list_chats shows which, and catch_up with \`chat\` reads one.`;
           // "\n\n" as an escape, not a literal two-line template: the repo has
           // no .gitattributes and core.autocrlf=true here, so a Windows
           // checkout would turn the literal into CRLF in the tool result.
@@ -4616,6 +4966,22 @@ const handleToolCall = async (
         return { content: [{ type: "text", text }] };
       }
 
+      case "list_chats": {
+        const access = loadAccess();
+        const asked = Math.floor(Number(args.limit));
+        const chats = [...getRecentByChat()].map(([chatId, { all }]) => ({
+          chatId,
+          name: chatName(chatId, all, access),
+          entries: all,
+        }));
+        const text = formatChatList(
+          chats,
+          asked > 0 ? Math.min(asked, MAX_CATCH_UP_LIMIT) : LIST_CHATS_DEFAULT,
+          LOG_TTL_MS / DAY_MS,
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
       case "list_groups": {
         if (!sock) throw new Error("WhatsApp not connected");
         const access = loadAccess();
@@ -4624,7 +4990,7 @@ const handleToolCall = async (
           content: [
             {
               type: "text",
-              text: formatGroupList(groups, access.groups),
+              text: formatGroupList(groups, access.groups, readAllOn(access)),
             },
           ],
         };
@@ -5124,7 +5490,7 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
   const isGroup = chatId.endsWith("@g.us");
   const access = loadAccess();
   if (isGroup) {
-    if (!access.groups[chatId]) return;
+    if (!access.groups[chatId] && !readAllOn(access)) return;
   } else {
     if (access.dmPolicy === "disabled") return;
     const peerJid = jidNormalizedUser(chatId);
@@ -5134,7 +5500,12 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
     // on-disk record of a contact the owner never allowlisted. The cost is
     // that a hand reply to a @lid contact nobody has mapped yet is dropped
     // until their next inbound message maps them - strictly less stored.
-    if (!isAllowedJid(peerJid, access.allowFrom)) return;
+    // Read-all keeps this chat anyway, so there the mapping is wanted: it is
+    // what puts this line in the same chat as the other side's messages.
+    if (!isAllowedJid(peerJid, access.allowFrom)) {
+      if (!readAllOn(access)) return;
+      await ensureLidResolved(peerJid);
+    }
   }
 
   // Only now is the text read at all. No diag line, no log line, nothing on
@@ -5144,7 +5515,9 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
   // payload too — msg.documentMessage etc. is undefined on those until
   // unwrapped, so a forwarded file silently read as "no media" without this.
   const content = normalizeMessageContent(msg.message) ?? msg.message;
-  const text = extractText(content);
+  const text = readAllOn(access)
+    ? messageText(msg.message)
+    : extractText(content);
   const media = classifyMedia(content);
   if (!text && !media) return; // reaction / protocol message — see NOTE 3
   // Self-sent media (Notes to Self, or the owner sending into any configured
@@ -5189,6 +5562,140 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
 }
 
 // ─── Poll votes ─────────────────────────────────────────────────────────
+
+/** The log line for a message kept only to be read: never routed, notified
+ *  or waiting for an answer. Undefined when there is nothing in it to read. */
+function readableLine(msg: WAMessage): MessageLogEntry | undefined {
+  const chatId = msg.key.remoteJid!;
+  const fromMe = !!msg.key.fromMe;
+  const media = classifyMedia(extractMessageContent(msg.message));
+  const text = messageText(msg.message);
+  if (!text) return undefined;
+  // A synced history message can carry its sender outside the key.
+  const senderJid = jidNormalizedUser(
+    chatId.endsWith("@g.us")
+      ? (msg.key.participant ?? msg.participant ?? chatId)
+      : chatId,
+  );
+  const groupName = groupNameCache[chatId] ?? groupsMeta[chatId]?.name;
+  return {
+    id: msg.key.id ?? "",
+    chat_id: chatId,
+    user: fromMe
+      ? ownerDisplayName()
+      : displaySenderName(msg.pushName, senderJid),
+    user_id: fromMe ? ownJid || "self" : senderJid,
+    text: neutralizeChannelTag(text),
+    ts: new Date(toEpochMs(msg.messageTimestamp) ?? Date.now()).toISOString(),
+    replied: true,
+    direction: fromMe ? "out" : "in",
+    ...(fromMe ? { by: "owner" as const } : { routed: false as const }),
+    ...(media ? { attachment_kind: media.kind } : {}),
+    ...(groupName && groupName !== chatId ? { group_name: groupName } : {}),
+  };
+}
+
+/** Read-all: stores a message without waking anyone. */
+async function keepForReading(msg: WAMessage): Promise<void> {
+  const chatId = msg.key.remoteJid!;
+  // Only for a group it has never heard of: this holds up every message behind
+  // it, and after some hours offline hundreds of groups come in at once.
+  if (chatId.endsWith("@g.us") && !Object.hasOwn(groupsMeta, chatId))
+    await resolveGroupName(chatId);
+  const line = readableLine(msg);
+  if (!line) {
+    const type = messageType(normalizeMessageContent(msg.message) ?? {});
+    logDiag(
+      `${LOG_PREFIX}: nothing to read in ${type} chat=${maskJid(chatId)}\n`,
+    );
+    return;
+  }
+  // Replayed after a reconnect, or already in with the history sync. Checked
+  // after the await above, so two copies cannot both get past it.
+  if (!loggedIds().has(line.id)) persistMessage(line);
+}
+
+/** WhatsApp sends a newly linked device the phone's recent history, once.
+ *  With read-all on, the part that falls inside the log's own retention is
+ *  kept as lines to read. Nothing here notifies, replies, downloads or counts
+ *  as waiting, in an allowlisted chat either: it all happened before. */
+async function importHistory(history: {
+  messages: WAMessage[];
+  contacts: { id: string; notify?: string }[];
+}): Promise<void> {
+  const access = loadAccess();
+  if (!readAllOn(access)) return;
+  const oldest = Date.now() - LOG_TTL_MS;
+  const recent = history.messages.filter((msg) => {
+    const chatId = msg.key?.remoteJid;
+    return (
+      !!chatId &&
+      !!msg.key.id &&
+      !!msg.message &&
+      (toEpochMs(msg.messageTimestamp) ?? 0) > oldest &&
+      readAllCovers(chatId, access) &&
+      !wasSentByServer(msg.key.id)
+    );
+  });
+
+  // Baileys has stored the sync's own @lid -> phone pairs by now. Without them
+  // one person's messages would sit under two chats and lose their name.
+  const unknown = new Set<string>();
+  for (const msg of recent)
+    for (const jid of [
+      msg.key.remoteJid,
+      msg.key.participant ?? msg.participant,
+    ])
+      if (jid && isLidUser(jid) && !lidMap[jidNormalizedUser(jid)])
+        unknown.add(jidNormalizedUser(jid));
+  if (unknown.size && sock && !(sock instanceof CloudApiSocket)) {
+    try {
+      const pairs = await sock.signalRepository.lidMapping.getPNsForLIDs([
+        ...unknown,
+      ]);
+      recordLidMappings((pairs ?? []).map(({ lid, pn }) => [lid, pn]));
+    } catch (err) {
+      logDiag(`${LOG_PREFIX}: history sync: no phone numbers: ${err}\n`);
+    }
+  }
+
+  // The names people chose for themselves arrive as a list of their own, and
+  // the messages carry none. Same store, same trust as contacts.upsert.
+  reloadContactsMap();
+  let named = false;
+  for (const { id, notify } of history.contacts)
+    if (notify && mergeContact(contactsMap, contactKey(id), { notify }))
+      named = true;
+  if (named) saveContactsMap();
+
+  // Chunks overlap each other and the live messages. Read right before the
+  // write, with no await between, so two chunks cannot both miss a line.
+  const onRecord = loggedIds();
+  const lines = new Map<string, MessageLogEntry>();
+  for (const msg of recent) {
+    const id = msg.key.id!;
+    if (onRecord.has(id) || lines.has(id)) continue;
+    // One at a time: this comes only once, so a message nobody can parse must
+    // not take the others with it.
+    try {
+      const line = readableLine(msg);
+      if (line) lines.set(id, line);
+    } catch (err) {
+      logDiag(`${LOG_PREFIX}: history sync: skipped a message: ${err}\n`);
+    }
+  }
+  if (lines.size) {
+    const inOrder = [...lines.values()].sort(byTs);
+    appendFileSync(
+      MESSAGE_LOG,
+      inOrder.map((line) => logLine(line, access)).join(""),
+    );
+    for (const id of lines.keys()) onRecord.add(id); // now they really are
+  }
+  logDiag(
+    `${LOG_PREFIX}: history sync: kept ${lines.size} of ${history.messages.length} message(s)\n`,
+  );
+}
 
 // Who may have a vote delivered: exactly the chats a message would be
 // delivered from. Someone else's vote goes through the same gate() an inbound
@@ -5253,7 +5760,10 @@ async function handlePollVote(
   if (!voterJid) return;
   // A DM's voter is its chat, already resolved above.
   if (!fromMe && isGroup) await ensureLidResolved(voterJid);
-  if (!pollVoteAllowed(chatJid, voterJid, fromMe)) return;
+  // Read-all: a poll can be sent to any chat, so its votes are kept from any
+  // chat, but only an allowlisted one's are handed to the agent.
+  const readOnly = !pollVoteAllowed(chatJid, voterJid, fromMe);
+  if (readOnly && !readAllCovers(chatJid, loadAccess())) return;
   // A replayed vote (same message id) was already counted and delivered.
   if (msg.key.id && messageAlreadyLogged(msg.key.id)) return;
 
@@ -5306,11 +5816,12 @@ async function handlePollVote(
     user_id: voterJid,
     text,
     ts,
-    replied: false,
+    replied: readOnly,
     direction: "in",
+    ...(readOnly ? { routed: false as const } : {}),
     ...(groupName && groupName !== chatJid ? { group_name: groupName } : {}),
   });
-  if (backlog) return;
+  if (backlog || readOnly) return;
   const notifyParams = {
     content: text,
     meta: {
@@ -5485,6 +5996,10 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
           extractText(normalizeMessageContent(protocol.editedMessage)),
           at,
         );
+      // Reading the chat without the correction would misquote the user. Not
+      // through logOwnerHandReply: fixing a typo answers nobody.
+      if (readAllCovers(msg.key.remoteJid, loadAccess()))
+        await keepForReading(msg);
       return;
     }
     // Before the hand-reply path claims it. When the owner IS the linked
@@ -5544,6 +6059,15 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 
   // Gate check
   const result = gate(remoteJid, senderJid, text, mentionedJids, !backlog);
+
+  if (
+    result.action === "drop" &&
+    (result.reason === "read-only" ||
+      // A configured group's unaddressed message was always kept for reading;
+      // with read-all on it is read as fully as any other chat's.
+      (result.keepContext && readAllCovers(remoteJid, loadAccess())))
+  )
+    return keepForReading(msg);
 
   if (result.action === "drop") {
     // resolveToPhone returns its INPUT when the lid is unmapped, so echoing it
@@ -5796,6 +6320,9 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   );
   if (!contentText && !imagePath && !attachment) {
     if (typingRoutable && !typingWasUp) typing.stop(remoteJid);
+    // A poll, a place, a contact card: never delivered, but with read-all on
+    // an allowlisted chat must not show less than the others do.
+    if (readAllCovers(remoteJid, access)) await keepForReading(msg);
     return;
   }
 
@@ -6195,6 +6722,7 @@ async function connectCloudApi(): Promise<void> {
 
 async function connectWhatsApp(): Promise<void> {
   if (PROVIDER === "cloud-api") return connectCloudApi();
+  idsOnRecord = undefined; // see loggedIds
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   state.keys = caseSafeKeys(state.keys);
   const needsPairing = !state.creds.registered;
@@ -6266,6 +6794,11 @@ async function connectWhatsApp(): Promise<void> {
       }
     }
     if (changed) saveContactsMap();
+  });
+  baileysSock.ev.on("messaging-history.set", (history) => {
+    importHistory(history).catch((err) => {
+      logDiag(`${LOG_PREFIX}: history sync failed: ${err}\n`);
+    });
   });
   baileysSock.ev.on("contacts.update", (updates) => {
     reloadContactsMap();
@@ -6435,11 +6968,21 @@ async function connectWhatsApp(): Promise<void> {
         `WhatsApp paired and connected as ${resolvedOwn}.`,
         `Your number is auto-added to the allowlist and policy is locked to allowlist mode.`,
         ``,
-        `To add another contact:`,
-        `  /whatsapp-channel:access policy pairing`,
-        `  → have them DM this number → they get a 6-digit code`,
-        `  /whatsapp-channel:access pair <code>`,
-        `  → auto-locks back to allowlist`,
+        ...(readAllOn(loadAccess())
+          ? [
+              `Read-all is on: ask about any chat or group of this account ("what's new on WhatsApp?", "what did <name> say?"), or ask to write to one.`,
+              `Only allowlisted chats can start something here by themselves.`,
+            ]
+          : [
+              `To ask Claude about ALL your chats and groups, not only the ones you allow:`,
+              `  /whatsapp-channel:access read-all on`,
+              ``,
+              `To add another contact:`,
+              `  /whatsapp-channel:access policy pairing`,
+              `  → have them DM this number → they get a 6-digit code`,
+              `  /whatsapp-channel:access pair <code>`,
+              `  → auto-locks back to allowlist`,
+            ]),
         ``,
         `To add a group:`,
         `  /whatsapp-channel:access group add <groupJid>`,

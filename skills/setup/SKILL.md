@@ -56,6 +56,16 @@ values for that key; plugin values only fill keys the file does not set. Do not 
 
 ## Phase 2: Connect
 
+**Linked device, not linked yet: ask this first**, it cannot be made up for
+later. WhatsApp sends a device the recent older messages only while it is being
+linked, and the plugin keeps them only with read-all on:
+
+> "Should I be able to read and write in **all** your chats and groups when you ask me to, or only in the ones you allow one by one? Either way, only people you allow can start something here."
+
+For all of them, run `/whatsapp-channel:access read-all on` (it says what is
+stored) before the user enters the pairing code. If they already asked for
+read-all, do not ask again.
+
 Restart Claude Code with the channel enabled after changing configuration:
 
 ```sh
@@ -63,7 +73,9 @@ claude --dangerously-load-development-channels plugin:whatsapp-channel@whatsapp-
 ```
 
 This flag registers the plugin as a channel so inbound messages wake the
-session. Call the WhatsApp `status` MCP tool.
+session. Linking, reading and writing work without it: in the desktop app, or for
+someone who only wants to ask about their chats, a normal new chat is enough.
+Call the WhatsApp `status` MCP tool.
 
 **Linked device:** If connected, proceed to access setup. If pairing, display
 `qr_image_path` if present and guide Settings → Linked Devices → Link a Device.
@@ -97,6 +109,10 @@ Your own number is added automatically. Ask:
 > 1. **Keep the default** (pairing mode) — recommended for most users
 > 2. **Allowlist only** — silently drop messages from unknown senders (no pairing reply)
 > 3. **Add a specific contact now** — if you already know their WhatsApp user ID
+
+With read-all on, skip this question: pairing is closed and nobody has to be
+added for the user to read or write anywhere. `/whatsapp-channel:access review`
+adds the people who may also talk to Claude.
 
 For option 1: No action needed, just confirm.
 For option 2: If `~/.whatsapp-channel/access.json` does not exist, write

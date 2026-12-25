@@ -135,6 +135,7 @@ fees, opt-in requirements, and API-side validation.
 | Explicit approved template sends                                    | No                     | `send_template`                          |
 | Existing groups, group personalities and group cron                 | Yes                    | Unsupported in this implementation       |
 | Message editing                                                     | Yes                    | Unsupported in this implementation       |
+| Read-all mode (ask about every chat, not only allowlisted ones)     | Yes, off by default    | Unsupported; the setting is ignored      |
 | Phone address-book/history import                                   | Linked-device features | Unsupported                              |
 | Same-number Business App coexistence synchronization                | Not applicable         | Not implemented or promised              |
 

@@ -91,6 +91,25 @@ describe("session-start.sh", () => {
     );
   });
 
+  // Linking needs no channel flag, and the desktop app has no way to pass one.
+  test("a saved number that is not linked yet is linked from this session", () => {
+    const dir = configuredStateDir({ allowFrom: [] });
+    rmSync(join(dir, ".baileys_auth"), { recursive: true });
+    const message = runHook(dir);
+    expect(message).toContain("Call the WhatsApp status tool");
+    expect(message).toContain("Link with phone number instead");
+    expect(message).not.toContain("Exit and launch");
+    expect(message).not.toContain('"');
+    // WhatsApp sends older messages once, while linking: read-all has to be
+    // on by then to keep them. Not worth asking when it already is.
+    expect(message).toContain("read-all on");
+    writeFileSync(
+      join(dir, "access.json"),
+      JSON.stringify({ dmPolicy: "allowlist", readAll: true }, null, 2),
+    );
+    expect(runHook(dir)).not.toContain("read-all on");
+  });
+
   // Claude Code exports plugin userConfig to hooks as CLAUDE_PLUGIN_OPTION_*.
   test("plugin cloud-api selection applies when no provider is saved", () => {
     const dir = configuredStateDir({ allowFrom: [] });

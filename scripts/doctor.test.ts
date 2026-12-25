@@ -214,6 +214,22 @@ describe("access-config", () => {
     expect(out).toContain(
       "[PASS] access-config: dmPolicy: allowlist, 2 allowed contact(s), 0 group(s)",
     );
+    expect(out).not.toContain("read-all");
+  });
+
+  test("read-all shows, since it decides which messages are on disk", () => {
+    const dir = freshStateDir();
+    writeFileSync(
+      join(dir, "access.json"),
+      JSON.stringify({
+        dmPolicy: "allowlist",
+        allowFrom: [],
+        groups: {},
+        pending: {},
+        readAll: true,
+      }),
+    );
+    expect(runDoctor(dir)).toContain("0 group(s), read-all on");
   });
 });
 

@@ -46,3 +46,16 @@ describe("formatGroupList", () => {
     expect(formatGroupList([], {})).toBe("This account is not in any groups.");
   });
 });
+
+test("read-all lists every joined group, since every one can be used", () => {
+  const text = formatGroupList(
+    [
+      { id: "1@g.us", subject: "Zeta" },
+      { id: "2@g.us", subject: "Alpha" },
+    ],
+    { "1@g.us": {} },
+    true,
+  );
+  expect(text).toContain("2 joined group(s)");
+  expect(text.indexOf("Alpha")).toBeLessThan(text.indexOf("Zeta"));
+});

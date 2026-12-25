@@ -1077,3 +1077,89 @@ describe("undo", () => {
     expect(viaWizard.out).toBe(viaUndo.out);
   });
 });
+
+describe("read-all", () => {
+  const FRIEND = "886911111111@s.whatsapp.net";
+  const inDir = (check: (dir: string, saved: () => any) => void) => {
+    const dir = freshStateDir();
+    try {
+      check(dir, () =>
+        JSON.parse(readFileSync(join(dir, "access.json"), "utf8")),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("on: says what it does and closes pairing", () => {
+    inDir((dir, saved) => {
+      writeFileSync(join(dir, ".env"), "WHATSAPP_MESSAGE_TTL_DAYS=30\n");
+      run(dir, "allow", FRIEND);
+      const { out, code } = run(dir, "read-all", "on");
+      expect(code, out).toBe(0);
+      expect(out).toContain("30 days");
+      // Who can still wake Claude, in numbers. And no advice to "group add":
+      // that would hand a group the very thing read-all keeps from it.
+      expect(out).toContain("1 contact(s) and 0 group(s)");
+      expect(out).not.toContain("group add");
+      // Pairing answers strangers with a code: every friend who writes would
+      // otherwise get "Pairing required".
+      expect(saved()).toMatchObject({ readAll: true, dmPolicy: "allowlist" });
+      expect(run(dir, "status").out).toContain("readAll:    on");
+    });
+  });
+
+  test("every other command leaves it as it is", () => {
+    inDir((dir, saved) => {
+      run(dir, "read-all", "on");
+      run(dir, "allow", FRIEND);
+      run(dir, "group", "add", "120363000000000001@g.us", "--mention");
+      run(dir, "set", "chunkMode", "newline");
+      expect(saved()).toMatchObject({ readAll: true, allowFrom: [FRIEND] });
+    });
+  });
+
+  test("pairing cannot be opened while it is on", () => {
+    inDir((dir, saved) => {
+      run(dir, "read-all", "on");
+      const { out, code } = run(dir, "policy", "pairing");
+      expect(code).toBe(1);
+      expect(out).toContain("read-all off");
+      expect(saved().dmPolicy).toBe("allowlist");
+    });
+  });
+
+  test("off: stops storing, and says what stays on disk", () => {
+    inDir((dir, saved) => {
+      run(dir, "read-all", "on");
+      const { out, code } = run(dir, "read-all", "off");
+      expect(code, out).toBe(0);
+      expect(saved().readAll).toBeUndefined();
+      expect(out).toContain("messages.jsonl");
+      // Off ends the reading at once, but what is on disk comes back with "on".
+      expect(out).toContain("no longer shown to Claude");
+      expect(run(dir, "status").out).toContain("readAll:    off");
+      expect(run(dir, "policy", "pairing").code).toBe(0);
+    });
+  });
+
+  test("a disabled channel stays disabled, and it says so", () => {
+    inDir((dir, saved) => {
+      run(dir, "policy", "disabled");
+      expect(run(dir, "read-all", "on").out).toContain("policy allowlist");
+      expect(saved().dmPolicy).toBe("disabled");
+    });
+  });
+
+  test("is not for a business number, nor for a typo", () => {
+    inDir((dir) => {
+      expect(run(dir, "read-all", "maybe").code).toBe(1);
+      expect(run(dir, "read-all").code).toBe(1);
+      writeFileSync(join(dir, ".env"), "WHATSAPP_PROVIDER=cloud-api\n");
+      const { out, code } = run(dir, "read-all", "on");
+      expect(code).toBe(1);
+      expect(out).toContain("linked-device");
+      expect(existsSync(join(dir, "access.json"))).toBe(false);
+    });
+  });
+});

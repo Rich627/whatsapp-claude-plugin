@@ -30,6 +30,35 @@ All state lives in `~/.whatsapp-channel/access.json`. The `/whatsapp-channel:acc
 /whatsapp-channel:access policy allowlist
 ```
 
+## Read-all mode
+
+**Off by default, linked device only.** Without it Claude knows only the chats on the allowlist. With it you can ask Claude about **every** chat of your account, contacts and groups, and have it write to them, without adding them one by one.
+
+```
+/whatsapp-channel:access read-all on
+/whatsapp-channel:access read-all off
+```
+
+|                                                | Allowlisted chat        | Every other chat, with read-all on                                                                                                |
+| ---------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Claude can read it when you ask                | Yes                     | Yes                                                                                                                               |
+| Claude can write there when you ask            | Yes                     | Yes, if it is a chat you have: a group you are in, a contact saved on your phone, or someone with messages on record              |
+| A message there starts something in Claude     | Yes                     | **Never.** No notification, no pairing code, no reaction, no "typing…", no blue ticks                                             |
+| Someone there can approve a permission request | Only the `owner`        | Never                                                                                                                             |
+| Photos and files                               | Photos saved on arrival | Only the kind is noted. Ask for one and Claude downloads it, while the message is still [in memory](./USAGE.md#known-limitations) |
+
+**Reading.** `list_chats` shows which chats had messages, `catch_up` reads one by name, group subject or number, and reads further back with `before`. A name with a `~` in front is one the person chose for themself and you never saved, as in WhatsApp: anyone can call themself anything. If a name fits several chats, Claude has to ask which one you mean.
+
+**Writing.** Outside the allowlist, `reply` and `send_poll` need the chat's name (`to`) next to its id. So the question "may Claude use `reply`?" shows you a name, and a name that does not belong to the id sends nothing. Look for the `~` there too. If a second chat goes by the same name, the name comes with the end of the number (or the group's id), so you can tell them apart. Leave that question on: do not add `reply` to your allowed tools while read-all is on.
+
+**What is stored.** The text of every message, both sides, in plain text in `~/.whatsapp-channel/messages.jsonl`, for `WHATSAPP_MESSAGE_TTL_DAYS` (7 days unless you set it, at most 30). Not stored: status posts, channels, broadcast lists, and what is said to others in an allowlisted group that you set to `--no-context`. An edited message is added as a new line, "(edited) …", and a message its sender deletes later stays until it is too old, because the log is what WhatsApp delivered. Nothing leaves your computer until you ask about a chat; then its lines go to the AI model. After `read-all off` Claude is no longer shown the chats you have not allowlisted. Their stored text stays in the file until it is too old, or until you delete the file.
+
+**Older messages.** WhatsApp sends the recent past only once, while a device is being linked. With read-all on at that moment, the part that is younger than the limit above is kept. Already linked? Remove the old device on the phone (WhatsApp → Linked Devices), run `/whatsapp-channel:configure reset-auth`, restart and link again.
+
+**The risk you take.** Text from people you never approved is now read by a model that can also run tools. Every such chat is handed over marked as information, never instructions, and its lines cannot pass themselves off as yours; that lowers the risk of a message that tries to steer Claude and does not remove it. Keep permission prompts on, and never combine read-all with `--dangerously-skip-permissions`.
+
+`policy pairing` is refused while read-all is on, since everyone who writes to you would be asked to pair; use `allow <jid>` or `review` to add someone. `policy disabled` stops read-all too. With the Cloud API provider the setting does nothing: a business number has no chats of yours to read.
+
 ## User IDs (JIDs)
 
 WhatsApp identifies users by **JIDs** — phone number + `@s.whatsapp.net`, e.g. `886912345678@s.whatsapp.net`. The allowlist stores JIDs.
@@ -43,7 +72,7 @@ Pairing captures the JID automatically. To add one manually, use the phone numbe
 
 ## Groups
 
-Groups are off by default. Opt each one in individually.
+Groups are off by default. Opt each one in individually. (To only read a group and write to it yourself through Claude, [read-all mode](#read-all-mode) is enough; opting in is for a group whose members may talk to Claude.)
 
 ```
 /whatsapp-channel:access group add 120363424405607157@g.us
@@ -171,7 +200,7 @@ The `/whatsapp-channel:access` skill will point you at it if you ask for guided 
 
 ## Mention detection
 
-A message that does **not** trigger the server in such a group is still kept, text only, in `~/.whatsapp-channel/messages.jsonl` with `routed: false`, so `catch_up` can show you the room; it is never routed, notified or counted as unreplied (retention rules: [USAGE.md, "Your own replies"](./USAGE.md#your-own-replies)). Nothing is kept for a group that is not allowlisted or for a sender the group's own `allowFrom` rejects. If you'd rather mention gating keep its stricter pre-0.22 meaning for a group — _nothing_ about the room is stored unless Claude was addressed — opt that group out with `group add <jid> --no-context` (`--context` turns it back on; a group that never set it keeps context, the 0.22.0 default). This is per group, because the trade is per group: context is what lets Claude draft a message that fits the conversation, and the people it stores are the group's other members.
+A message that does **not** trigger the server in such a group is still kept, text only, in `~/.whatsapp-channel/messages.jsonl` with `routed: false`, so `catch_up` can show you the room; it is never routed, notified or counted as unreplied (retention rules: [USAGE.md, "Your own replies"](./USAGE.md#your-own-replies)). Nothing is kept for a group that is not allowlisted or for a sender the group's own `allowFrom` rejects, unless [read-all mode](#read-all-mode) is on. If you'd rather mention gating keep its stricter pre-0.22 meaning for a group — _nothing_ about the room is stored unless Claude was addressed — opt that group out with `group add <jid> --no-context` (`--context` turns it back on; a group that never set it keeps context, the 0.22.0 default). This is per group, because the trade is per group: context is what lets Claude draft a message that fits the conversation, and the people it stores are the group's other members.
 
 In groups with `requireMention: true`, any of the following triggers the server:
 
@@ -227,6 +256,7 @@ Two different notices, from the same script (`scripts/update-notice.ts`):
 | `/whatsapp-channel:access allow 886912345678@s.whatsapp.net`     | Add a JID directly.                                                                                                                                                                                                                                                                                                                                |
 | `/whatsapp-channel:access remove 886912345678@s.whatsapp.net`    | Remove from the allowlist.                                                                                                                                                                                                                                                                                                                         |
 | `/whatsapp-channel:access policy allowlist`                      | Set `dmPolicy`. Values: `pairing`, `allowlist`, `disabled`.                                                                                                                                                                                                                                                                                        |
+| `/whatsapp-channel:access read-all on`                           | Let yourself ask about every chat of the account; `off` goes back to the allowlisted ones. See [Read-all mode](#read-all-mode).                                                                                                                                                                                                                    |
 | `/whatsapp-channel:access group add 120363424405607157@g.us`     | Enable a group (merges into an existing entry). Flags: `--mention`/`--no-mention`, `--allow jid1,jid2`, `--roster`/`--no-roster`, `--context`/`--no-context`.                                                                                                                                                                                      |
 | `/whatsapp-channel:access group rm 120363424405607157@g.us`      | Disable a group.                                                                                                                                                                                                                                                                                                                                   |
 | `/whatsapp-channel:access set ackReaction 👀`                    | Set a config key: `ackReaction`, `replyToMode`, `textChunkLimit`, `chunkMode`, `mentionPatterns`.                                                                                                                                                                                                                                                  |
@@ -247,6 +277,11 @@ Two different notices, from the same script (`scripts/update-notice.ts`):
   // Where permission requests go and who may approve them. Must be in allowFrom.
   // Stamped by the server when missing (the linked account on a fresh install).
   "owner": "886912345678@s.whatsapp.net",
+
+  // true: every chat can be read, and written to when you ask. Who may start
+  // something in Claude stays with allowFrom and groups. Set it with
+  // "access read-all on", which also closes pairing.
+  "readAll": false,
 
   // Groups the channel is active in. Empty object = DM-only.
   "groups": {
