@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.34.2",
+      notes: [
+        "Permission requests: a 👍 or 👎 in any skin tone now counts as an answer.",
+      ],
+    },
+    {
       version: "0.34.1",
       notes: [
         "Reactions on older replies are skipped when the exact message text is unknown.",
