@@ -5,8 +5,10 @@ import { spawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -17,8 +19,8 @@ import { BufferJSON } from "@whiskeysockets/baileys";
 export const pause = (ms: number) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function until(check: () => boolean, what: string) {
-  const deadline = Date.now() + 10000;
+export async function until(check: () => boolean, what: string, ms = 10000) {
+  const deadline = Date.now() + ms;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await pause(25);
@@ -31,6 +33,19 @@ export const OWN_LID = "500000000000000@lid";
 type Fixture = {
   groups?: Record<string, { id: string; subject: string }>;
   lids?: Record<string, string>;
+  /** What the phone still has of a chat, by the jid it uses: oldest first. */
+  older?: Record<string, unknown[]>;
+  /** Chats the phone gives no older messages for: it is off. */
+  silent?: string[];
+  /** WhatsApp's media servers, by directPath: the file in base64, or the HTTP
+   *  status it is refused with. Anything else is a 404. */
+  files?: Record<string, string | number>;
+  /** Message id -> the new directPath, once the phone has uploaded its file
+   *  again. For any other message the phone never answers. */
+  reuploads?: Record<string, string>;
+  /** Not linked yet: the server starts with a pairing code on screen instead of
+   *  a connection. emit("connection.update", {connection: "open"}) links it. */
+  linking?: true;
 };
 
 export async function startLinkedServer(
@@ -44,10 +59,16 @@ export async function startLinkedServer(
     /** messages.jsonl lines already on disk. */
     log?: Record<string, unknown>[];
     env?: Record<string, string>;
+    /** A restart: the `dir` of a server closed with `{ keep: true }`. */
+    dir?: string;
   } = {},
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "wa-linked-server-"));
+  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "wa-linked-server-"));
   const file = (name: string) => join(dir, name);
+  // The last run's traffic is not this one's: the fake would play it again,
+  // and an old "connected" line would end the wait below too soon.
+  for (const name of ["wa-in.jsonl", "wa-out.jsonl", "diag.log"])
+    rmSync(file(name), { force: true });
   const jsonl = (name: string): any[] =>
     existsSync(file(name))
       ? readFileSync(file(name), "utf8")
@@ -63,17 +84,29 @@ export async function startLinkedServer(
   );
   writeFileSync(
     file("wa-fixture.json"),
-    JSON.stringify({
-      user: {
-        id: OWN.replace("@", ":7@"),
-        lid: OWN_LID.replace("@", ":7@"),
-        name: "Owner Name",
+    JSON.stringify(
+      {
+        ...options.fixture,
+        user: {
+          id: OWN.replace("@", ":7@"),
+          lid: OWN_LID.replace("@", ":7@"),
+          name: "Owner Name",
+        },
+        groups,
       },
-      lids: options.fixture?.lids ?? {},
-      groups,
-    }),
+      BufferJSON.replacer,
+    ),
   );
   writeFileSync(file("access.json"), JSON.stringify(access));
+  // What tells a linked device from one that still has to be.
+  const linking = options.fixture?.linking;
+  if (!linking) {
+    mkdirSync(file(".baileys_auth"), { recursive: true });
+    writeFileSync(
+      file(".baileys_auth/creds.json"),
+      JSON.stringify({ registered: true }),
+    );
+  }
   if (options.contacts)
     writeFileSync(file("contacts.json"), JSON.stringify(options.contacts));
   if (options.lidMap)
@@ -98,6 +131,7 @@ export async function startLinkedServer(
         FAKE_WHATSAPP_DIR: dir,
         WHATSAPP_PROVIDER: "baileys",
         WHATSAPP_QUIET: "1",
+        ...(linking && { WHATSAPP_PHONE_NUMBER: OWN.split("@")[0] }),
         ...options.env,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -128,16 +162,17 @@ export async function startLinkedServer(
     return replies.get(id).result;
   }
 
-  async function close() {
-    if (child.exitCode === null) {
+  async function close({ keep = false } = {}) {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
       child.kill("SIGTERM");
-      await Promise.race([
-        new Promise((resolve) => child.once("exit", resolve)),
-        pause(3000),
-      ]);
-      if (child.exitCode === null) child.kill("SIGKILL");
+      await Promise.race([exited, pause(3000)]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        if (keep) await exited; // the next server needs its lock
+      }
     }
-    rmSync(dir, { recursive: true, force: true });
+    if (!keep) rmSync(dir, { recursive: true, force: true });
   }
 
   let instructions = "";
@@ -149,11 +184,13 @@ export async function startLinkedServer(
     });
     instructions = hello.instructions ?? "";
     // The welcome text, not the "connected as" line logged a moment before it:
-    // a test that reads diag() must find both.
+    // a test that reads diag() must find both. The server asks for a pairing
+    // code only 5 seconds after it has made its socket.
+    const ready = linking ? /Pairing code: / : /paired and connected as/;
     await until(
-      () =>
-        /paired and connected as/.test(readFileSync(file("diag.log"), "utf8")),
+      () => ready.test(readFileSync(file("diag.log"), "utf8")),
       `linked connection\n${stderr}`,
+      linking ? 20000 : undefined,
     );
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
   } catch (err) {
@@ -173,6 +210,21 @@ export async function startLinkedServer(
     close,
     emit,
     request,
+    /** The history the phone sends while it is being linked, of any age. */
+    linkHistory(messages: unknown[], more: Record<string, unknown> = {}) {
+      emit("messaging-history.set", {
+        messages,
+        chats: [],
+        contacts: [],
+        syncType: 2, // FULL
+        ...more,
+      });
+    },
+    /** access.json changed from outside, as the access command does it. */
+    setAccess(next: Record<string, unknown>) {
+      writeFileSync(file("access.json.new"), JSON.stringify(next));
+      renameSync(file("access.json.new"), file("access.json"));
+    },
     /** One live message, the way Baileys hands it over. Returns its id. */
     receive(
       key: { remoteJid: string; participant?: string; fromMe?: boolean },

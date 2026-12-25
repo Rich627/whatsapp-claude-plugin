@@ -7,10 +7,13 @@
 // routes through one of these.
 
 /** Strips the characters that would break the `<channel …>` envelope out of
- *  a display string. Undefined in, undefined out, so a caller can keep its
- *  own "no name" fallback. */
+ *  a display string, and those that turn the writing direction of what comes
+ *  after them: with one, "muM" is on the screen as "Mum". Undefined in,
+ *  undefined out, so a caller can keep its own "no name" fallback. */
 export function safeName(s: string | undefined | null): string | undefined {
-  return s?.replace(/[<>\[\]\r\n;]/g, "_");
+  return s
+    ?.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/[<>\[\]\r\n;]/g, "_");
 }
 
 // pushName is profile text the SENDER sets, and it lands in the `user=`

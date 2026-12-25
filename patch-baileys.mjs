@@ -1,9 +1,12 @@
 /**
- * Patches @whiskeysockets/baileys 7.0.0-rc14 connection payload fields.
+ * Patches @whiskeysockets/baileys 7.0.0-rc14: connection payload fields, and
+ * which history gets through its event buffer.
  * Runs as a postinstall script — safe to re-run.
  *
  * 1. passive: true → false  (causes device_removed disconnect)
  * 2. delete lidDbMigrated    (unrecognized field, rejected by WA)
+ * 3. ask for ten years of history (only when a full sync is asked for)
+ * 4. let every on-demand history page through (repeats were dropped)
  * Noise initialization and the WA Web version use the upstream fixes (rc12 on).
  */
 
@@ -85,9 +88,9 @@ console.log("patching baileys rc14...");
 
 // "NOT INSTALLED HERE" IS NOT "TARGET VANISHED", and the whole rework turns on
 // that distinction. Without this check a hoisted or absent
-// node_modules/@whiskeysockets/baileys makes both patches take the
-// missing-file branch, and the install fails with two identical "layout
-// likely changed, needs manual review" lines - none of which is the actual
+// node_modules/@whiskeysockets/baileys makes every patch take the
+// missing-file branch, and the install fails with a row of "layout likely
+// changed, needs manual review" lines - none of which is the actual
 // condition. Exit 0: nothing is unpatched, because there is nothing here to
 // patch, and a workspace that hoists its dependencies elsewhere must not fail
 // its install over where this script happened to look.
@@ -115,6 +118,40 @@ patch(
   "lidDbMigrated: false",
   "/* lidDbMigrated removed */",
   "lidDbMigrated",
+);
+
+// Patch 3: ask for ten years of history
+// With no limit in the request the phone uses its own, about one year. The
+// most a phone is known to give is around three, and asking for more does no
+// harm (mautrix-whatsapp's config notes); these are the values
+// verygoodplugins/whatsapp-mcp sends. Without syncFullHistory both stay
+// undefined, which protobuf leaves out: that pairing payload is byte for byte
+// the one Baileys sends.
+patch(
+  "Utils/validate-connection.js",
+  "historySyncConfig: {\n            storageQuotaMb:",
+  "historySyncConfig: {\n            fullSyncDaysLimit: config.syncFullHistory ? 3650 : undefined,\n            fullSyncSizeMbLimit: config.syncFullHistory ? 102400 : undefined,\n            storageQuotaMb:",
+  "ten years of history",
+);
+
+// Patch 4: every on-demand history page comes through, and whole
+// The event buffer hands each chat and message in a history event over once
+// per connection. Older messages are asked for page after page, so from the
+// second page on the chat was missing, and a page seen before (asked for
+// twice, or received while linking with read-all off) came in empty, which
+// reads as "the chat begins here". The bulk history sent while linking
+// overlaps itself and is still handed over once.
+patch(
+  "Utils/event-buffer.js",
+  "if (!existingChat && !historyCache.has(id)) {",
+  "if (!existingChat && (eventData.syncType === 6 /* ON_DEMAND */ || !historyCache.has(id))) {",
+  "on-demand history, chats",
+);
+patch(
+  "Utils/event-buffer.js",
+  "if (!existingMsg && !historyCache.has(key)) {",
+  "if (!existingMsg && (eventData.syncType === 6 /* ON_DEMAND */ || !historyCache.has(key))) {",
+  "on-demand history, messages",
 );
 
 if (unapplied > 0) {

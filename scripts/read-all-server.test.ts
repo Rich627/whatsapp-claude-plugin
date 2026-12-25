@@ -658,7 +658,7 @@ test.concurrent(
         await server.tool("catch_up", { chat: "asha", limit: 5, before: rest })
       ).text;
       expect(shown(third)).toEqual(["line 0.", "line 1."]);
-      expect(third).not.toContain("older");
+      expect(third).not.toContain("before=");
     } finally {
       await server.close();
     }

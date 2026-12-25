@@ -57,6 +57,18 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.36.0",
+      notes: [
+        "Read-all now keeps every chat with no day limit. For less, set WHATSAPP_HISTORY_DAYS.",
+        "Your old chats come in when you link WhatsApp once more with read-all on. Steps: README.",
+        "New search_messages: find messages by words, person, chat, date or type (photo, link...).",
+        "New fetch_older_messages: ask your phone for the older messages of one chat.",
+        "catch_up and list_chats take dates, so you can ask about March 2024.",
+        "Old photos, videos, voice notes and files can be opened too, also after a restart.",
+        "Several Claude windows: one taking over the connection no longer splits a person's chat in two.",
+      ],
+    },
+    {
       version: "0.35.0",
       notes: [
         "Read-all mode: ask Claude about every chat, or to write there: /whatsapp-channel:access read-all on",

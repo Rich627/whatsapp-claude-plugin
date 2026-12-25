@@ -25,8 +25,9 @@ to fix the issue before any public disclosure.
 
 ## Scope & things to keep in mind
 
-- Runtime secrets (WhatsApp auth, access config) live in `~/.whatsapp-channel/` and
-  must **never** be committed to the repository. If you find credentials or tokens in
+- Runtime secrets (WhatsApp auth, access config, and the messages themselves in
+  `history.db` and `messages.jsonl`) live in `~/.whatsapp-channel/` and must **never**
+  be committed to the repository. If you find credentials or tokens in
   the git history or in a PR, treat it as a security report.
 - Access control (DM/group allowlists, pairing codes, LID↔phone mapping) is a security
   boundary. Bugs that let an unauthorized sender trigger the agent are in scope.

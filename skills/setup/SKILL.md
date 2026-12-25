@@ -56,11 +56,11 @@ values for that key; plugin values only fill keys the file does not set. Do not 
 
 ## Phase 2: Connect
 
-**Linked device, not linked yet: ask this first**, it cannot be made up for
-later. WhatsApp sends a device the recent older messages only while it is being
-linked, and the plugin keeps them only with read-all on:
+**Linked device, not linked yet: ask this first.** The phone sends its old chats
+while a device is being linked, and the plugin keeps them only with read-all on.
+Turned on later, the user has to link once more to get them:
 
-> "Should I be able to read and write in **all** your chats and groups when you ask me to, or only in the ones you allow one by one? Either way, only people you allow can start something here."
+> "Should I be able to read and write in **all** your chats and groups when you ask me to, old messages included, or only in the ones you allow one by one? Either way, only people you allow can start something here."
 
 For all of them, run `/whatsapp-channel:access read-all on` (it says what is
 stored) before the user enters the pairing code. If they already asked for
@@ -81,7 +81,9 @@ Call the WhatsApp `status` MCP tool.
 `qr_image_path` if present and guide Settings → Linked Devices → Link a Device.
 Use the supplied numeric pairing code if preferred. To save a number for future
 pairing, run `/whatsapp-channel:configure <phone>` (country code, digits only).
-Recheck status after pairing. Never read Baileys credential files.
+Recheck status after pairing. With read-all on, the old chats then come in by
+themselves. That can take a while: Claude stays open and the phone online, and
+status says how much is saved. Never read Baileys credential files.
 
 **Cloud API:** No phone pairing or QR is required. Follow
 [docs/cloud-api.md](../../docs/cloud-api.md): expose the default local

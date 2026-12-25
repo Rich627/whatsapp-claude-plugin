@@ -7,8 +7,8 @@ routing table at the bottom before starting any non-trivial task.
 
 WhatsApp MCP Server plugin for Claude Code — connects WhatsApp as a messaging channel
 via the linked-device protocol (Baileys). Bidirectional messaging, media, voice
-transcription, access control, read-all mode, per-group AI personalities, cron tasks. Published on
-claude.com/plugins.
+transcription, access control, read-all mode with the full message history, per-group AI
+personalities, cron tasks. Published on claude.com/plugins.
 
 ## Tech Stack & Commands
 
@@ -16,10 +16,12 @@ claude.com/plugins.
 - **Deps (only 4 — no new dependencies without the user's explicit approval):**
   `@modelcontextprotocol/sdk`, `@whiskeysockets/baileys@7.0.0-rc14`,
   `@inquirer/prompts`, `zod`
-  (2 connection payload fields are patched by `patch-baileys.mjs` via postinstall;
-  rc12 brought the upstream message-spoofing and Noise initialization fixes; rc14
-  is the first release whose spoofing guard still accepts the phone's own sync).
-- **Tests:** there IS a test suite — 42 `*.test.ts` files under `lib/` and
+  (2 connection payload fields, how much history is asked for while linking, and older
+  messages getting lost in Baileys' event buffer are patched by `patch-baileys.mjs` via
+  postinstall; rc12 brought the upstream
+  message-spoofing and Noise initialization fixes; rc14 is the first release whose
+  spoofing guard still accepts the phone's own sync).
+- **Tests:** there IS a test suite — over 40 `*.test.ts` files under `lib/` and
   `scripts/`, run with `bun test`. There is no `test` script in `package.json`;
   `bun test` finds them itself.
 - **Linting:** Trunk (prettier, markdownlint, shellcheck, shfmt, checkov, trufflehog).
@@ -37,7 +39,9 @@ trunk fmt       # format
 resolves and emits, it does not check types, so an out-of-scope or misspelled
 identifier bundles happily and tells you nothing. Use `tsc` directly. This repo
 has no `tsconfig.json` and no local `typescript` dependency, so pass the options
-on the command line (verified 2026-09-08: exit 0, no errors):
+on the command line. Bun's own types are not installed either, so six errors are
+expected (verified 2026-12-25): `Bun` twice, `request`, `import.meta.dir` and
+`bun:sqlite` twice. Any other one is yours:
 
 ```bash
 bunx --bun typescript@5 --noEmit --skipLibCheck \
@@ -68,6 +72,10 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             ├─ tasks.md   (agent-maintained open-task list, read by catch_up)
                             ├─ messages.jsonl   (inbound + owner/Claude context lines, pruned
                             │                    hourly to WHATSAPP_MESSAGE_TTL_DAYS, default 7)
+                            ├─ history.db       (read-all only: every message of every chat, SQLite,
+                            │                    no day limit unless WHATSAPP_HISTORY_DAYS is set;
+                            │                    after read-all off it is not read, and deleted once
+                            │                    unused for WHATSAPP_MESSAGE_TTL_DAYS)
                             ├─ sent.jsonl       (id + ts of the plugin's own sends, 24h)
                             ├─ polls.json       (send_poll's polls + the secret their votes need, 30 days)
                             ├─ .aged-out-chats.json  (hashed chat_id -> when a WAITING line
@@ -75,18 +83,26 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             └─ inbox/     (attachments, pruned to the same horizon as messages.jsonl)
 ```
 
-- **`server.ts`** — the entire MCP server in one file (~5400 lines; re-check with
+- **`server.ts`** — the entire MCP server in one file (over 7000 lines; re-check with
   `wc -l` rather than trusting this number). MCP tools exposed to Claude: `reply`,
   `send_poll`, `react`, `set_presence`, `download_attachment`, `edit_message`, `status`,
-  `unreplied`, `catch_up`, `list_chats`, `list_groups`, `mark_read`.
+  `unreplied`, `catch_up`, `list_chats`, `search_messages`, `fetch_older_messages`,
+  `list_groups`, `mark_read`.
   Also contains: access-control engine (DM policies `pairing`/`allowlist`/`disabled`,
   group policies, pairing codes with 1-hour TTL, LID↔phone mapping; `readAll` widens
   what is stored and writable, never who is delivered: its messages stay a gate
-  "drop"), message pipeline
-  (access gate → routing → mention detection → text/media extraction → optional
-  transcription → 4096-char chunking in `length` or `newline` mode per
+  "drop". With it on, every message is saved in `history.db`, except in a group with
+  `context: false`; `messages.jsonl` still decides routing and replied/unreplied),
+  message pipeline (access gate → routing → mention detection → text/media extraction
+  → optional transcription → 4096-char chunking in `length` or `newline` mode per
   `access.json`'s `chunkMode`), per-group personality loading, cron parser (reads the
   `## Cron Jobs` section — exactly that heading — in each group's `config.md`).
+- **`lib/`** — the logic that is tested without starting the server, each file next to
+  its tests; never imports `server.ts`. The message history is `history-store.ts`
+  (`history.db`), `history-query.ts` (the dates, types and words the tools take),
+  `older-messages.ts` (asks the phone for older messages, page by page) and
+  `saved-media.ts` (what a later download needs, and asking the phone for a file
+  WhatsApp's servers have dropped).
 - **`skills/`** — user-facing commands: `/whatsapp-channel:setup`,
   `:configure`, `:access`.
 - **`hooks/hooks.json`** → `hooks-handlers/session-start.sh` — onboarding detection at

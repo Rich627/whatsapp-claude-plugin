@@ -1,6 +1,6 @@
 ---
 name: access
-description: WhatsApp channel access — approve pairings, edit allowlists, set DM/group policy, turn read-all mode on or off. Use when the user asks to pair, approve someone, check who's allowed, or change policy for the WhatsApp channel, when they want Claude to be able to read or write to ALL their chats and groups — that is this skill's `read-all` — and equally when they ask to add contacts or groups, set up access, or take someone's access away — that is this skill's `review`.
+description: WhatsApp channel access — approve pairings, edit allowlists, set DM/group policy, turn read-all mode on or off. Use when the user asks to pair, approve someone, check who's allowed, or change policy for the WhatsApp channel, when they want Claude to be able to read, search or write to ALL their chats and groups, old messages included — that is this skill's `read-all` — and equally when they ask to add contacts or groups, set up access, or take someone's access away — that is this skill's `review`.
 user-invocable: true
 allowed-tools:
   - Bash(ls ~/.whatsapp-channel)
@@ -84,9 +84,10 @@ the same order the status screen below lists them: `review` for either
 direction, or the terminal wizard for someone who wants the decision made
 with no AI model involved.
 
-"Read all my chats", "why can you not see this chat", "let me message anyone
-through you" are `read-all`: the user wants to ask about their own chats, not to
-let more people talk to this session. Do not add contacts or groups for that.
+"Read all my chats", "search my old messages", "why can you not see this chat",
+"let me message anyone through you" are `read-all`: the user wants to ask about
+their own chats, not to let more people talk to this session. Do not add
+contacts or groups for that.
 
 ### No args — status
 
@@ -179,10 +180,10 @@ Lets the user ask about EVERY chat of their account, contacts and groups, and
 write to them through you. Who can reach this session does not change: only
 allowlisted chats start anything. Linked device only.
 
-1. For `on`, first say in two sentences what they are choosing: the text of
-   every chat, both sides, is kept on this computer (7 days unless
-   `WHATSAPP_MESSAGE_TTL_DAYS` says otherwise), and what you read for them goes
-   to the AI model. If they asked for it knowing that, go on; if not, wait for
+1. For `on`, first say in two sentences what they are choosing: every message of
+   every chat, both sides, is kept on this computer with no day limit (unless
+   `WHATSAPP_HISTORY_DAYS` says otherwise), and what you read for them goes to
+   the AI model. If they asked for it knowing that, go on; if not, wait for
    their yes.
 2. Run it, do not edit `readAll` by hand (`on` also closes pairing):
 
@@ -191,9 +192,18 @@ allowlisted chats start anything. Linked device only.
    ```
 
 3. Report what it printed. It works at once, no restart.
-4. Older messages come only while a device is being linked. If the phone is
-   already linked and the user wants them: they remove the old device on the
-   phone, then `/whatsapp-channel:configure reset-auth`, restart, link again.
+4. Old chats, if the user wants them:
+   - All in one go: the phone sends them while a device is being linked, and
+     decides how far back it goes. Already linked? With read-all on, they log
+     the old device out on the phone (WhatsApp > Linked Devices), then
+     `/whatsapp-channel:configure reset-auth`, quit every Claude window, open
+     it again and link again.
+   - One chat: the `fetch_older_messages` tool, without linking again. The phone
+     has to be online.
+   - Deleted messages do not come back either way.
+5. For `off`, run the same command with `off` and report what it printed. From
+   then on nothing in `history.db` is shown to you, and the server deletes the
+   file later by itself. Delete it now only if the user asks for that.
 
 ### `group add <groupJid>` (optional: `--mention`/`--no-mention`, `--allow jid1,jid2`, `--roster`/`--no-roster`)
 

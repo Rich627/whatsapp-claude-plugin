@@ -139,12 +139,25 @@ offer.
 ### `reset-auth`
 
 Clear the Baileys auth state so the user can re-pair with a new device or
-phone number.
+phone number, or link once more to get their old chats: the phone sends those
+while a device is being linked.
 
 1. Confirm the user wants to do this — re-pairing will be required.
-2. `rm -rf ~/.whatsapp-channel/.baileys_auth` — only this directory. Never
-   remove Cloud credentials or access state.
-3. Inform: _"Auth cleared. Restart your Claude Code session to re-pair."_
+2. For old chats, read-all has to be on **before** they link, or none of them
+   are kept. Read `~/.whatsapp-channel/access.json`; without `"readAll": true`,
+   offer `/whatsapp-channel:access read-all on` first.
+3. Ask them to log the old device out on the phone (WhatsApp > Linked Devices),
+   or it stays in that list.
+4. `rm -rf ~/.whatsapp-channel/.baileys_auth` — only this directory. Never
+   remove Cloud credentials or access state. The saved messages (`history.db`,
+   `messages.jsonl`) stay too, except in step 5.
+5. Only if they will link a **different** number: the saved messages of the old
+   number would mix with the new ones. Say so, and offer to delete `history.db`
+   and `messages.jsonl`. That cannot be undone, so do it only on a clear yes.
+6. Inform: _"Auth cleared. Quit every Claude Code window, open it again and ask
+   me to link your WhatsApp."_ For old chats, add that they come in by
+   themselves after linking, which can take a while: Claude stays open and the
+   phone online. The `status` tool then says how much is saved.
 
 ### `clear` — remove the linked-device pairing number
 

@@ -10,6 +10,7 @@
  * /whatsapp-channel:setup selects the connection and configures access.
  */
 
+import { SQLiteError } from "bun:sqlite";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -62,6 +63,7 @@ import {
   realpathSync,
   chmodSync,
   existsSync,
+  utimesSync,
 } from "fs";
 import { homedir } from "os";
 import { join, extname, sep, basename, resolve } from "path";
@@ -124,6 +126,8 @@ import {
 import { logContainsId } from "./lib/message-log-probe";
 import {
   formatChatList,
+  formatSavedChats,
+  historyDays,
   indentLines,
   leftOut,
   localTime,
@@ -134,8 +138,32 @@ import {
   olderPage,
   READ_ONLY_NOTE,
   readAllInstructions,
+  savedSummary,
   withoutRepeats,
 } from "./lib/read-all";
+import {
+  HistoryStore,
+  type HistoryFilter,
+  type SavedMessage,
+} from "./lib/history-store";
+import {
+  searchWords,
+  sinceTime,
+  typeFilter,
+  untilTime,
+} from "./lib/history-query";
+import {
+  OlderMessages,
+  type Anchor,
+  type OlderResult,
+} from "./lib/older-messages";
+import {
+  fetchMedia,
+  mediaFile,
+  fileToFetch,
+  packMedia,
+  unpackMedia,
+} from "./lib/saved-media";
 import { groupGate } from "./lib/group-gate";
 import { ownerStamp, parsePermissionReply } from "./lib/owner";
 import {
@@ -211,6 +239,9 @@ const CONTACTS_FILE = join(STATE_DIR, "contacts.json");
 const GROUPS_META_FILE = join(STATE_DIR, "groups-meta.json");
 const DM_ACTIVITY_FILE = join(STATE_DIR, "dm-activity.json");
 const MESSAGE_LOG = join(STATE_DIR, "messages.jsonl");
+// With read-all on: every message of every chat, for as long as
+// WHATSAPP_HISTORY_DAYS says, which is forever unless it is set.
+const HISTORY_DB = join(STATE_DIR, "history.db");
 // Every message id THIS server sent (see trackSent). Never an inbound id.
 const SENT_LOG = join(STATE_DIR, "sent.jsonl");
 // Every poll send_poll sent in the last 30 days, with the secret its votes
@@ -318,6 +349,15 @@ const REACTIONS = reactionsEnabled(process.env.WHATSAPP_REACTIONS);
 const { ms: LOG_TTL_MS, note: TTL_NOTE } = resolveTtlMs(
   process.env.WHATSAPP_MESSAGE_TTL_DAYS,
 );
+// How many days the saved history keeps: all of them unless set, and 0 keeps
+// no history. Its note is logged where TTL_NOTE is, for the same reason.
+const { days: HISTORY_DAYS, note: HISTORY_NOTE } = historyDays(
+  process.env.WHATSAPP_HISTORY_DAYS,
+);
+// How long the phone gets to answer when it is asked for older messages, or to
+// upload a file again. It may be switched off, and then no answer ever comes.
+const phoneWait = Number(process.env.WHATSAPP_PHONE_WAIT_SECONDS);
+const PHONE_WAIT_MS = (phoneWait > 0 ? phoneWait : 30) * 1000;
 // How long "typing…" is kept up in a chat whose message the agent is working
 // on (lib/presence.ts); 0 = only the single update at pickup, as before.
 // Its note is logged where TTL_NOTE is, for the same reason.
@@ -365,6 +405,11 @@ mkdirSync(PROVIDER === "baileys" ? AUTH_DIR : STATE_DIR, {
   recursive: true,
   mode: 0o700,
 });
+// The mode above is only for a folder that is made here. One made by hand is
+// open to every account on this computer, and with it the messages in it.
+try {
+  chmodSync(STATE_DIR, 0o700);
+} catch {} // somebody else's folder, e.g. a mounted one
 mkdirSync(INBOX_DIR, { recursive: true });
 
 // ─── Single-instance lock ──────────────────────────────────────────────
@@ -1165,8 +1210,13 @@ async function becomePrimary(): Promise<void> {
   // startup would leave a promoted secondary pruning on a horizon it never
   // mentioned. Empty when the variable was unset or taken as given.
   if (TTL_NOTE) logDiag(`${LOG_PREFIX}: ${TTL_NOTE}\n`);
+  if (HISTORY_NOTE) logDiag(`${LOG_PREFIX}: ${HISTORY_NOTE}\n`);
   if (TYPING_NOTE) logDiag(`${LOG_PREFIX}: ${TYPING_NOTE}\n`);
   setInterval(pruneMessageLog, 60 * 60 * 1000).unref();
+  // The primary before this one went on learning whose @lid is whose. With the
+  // pairs of this process' own start one person is two chats again, and the
+  // next pair would write the old map over the file.
+  loadLidMap();
   // A promoted secondary loaded sent.jsonl at ITS boot; the primary it is
   // replacing kept appending since. Re-read (pruneMessageLog -> pruneSentLog)
   // before the socket opens, or its replayed sends read as hand replies.
@@ -1445,7 +1495,11 @@ function isKnownChat(chat_id: string): boolean {
     reloadContactsMap(); // `access forget` edits it from outside
     if (contactsMap[contactKey(chat_id)]?.name) return true;
   }
-  return getRecentByChat().has(chatKeyer()(chat_id));
+  const chatId = chatKeyer()(chat_id);
+  return (
+    getRecentByChat().has(chatId) ||
+    readHistory((store) => !!store.oldest(chatId), false)
+  );
 }
 
 function assertAllowedChat(chat_id: string): void {
@@ -1479,9 +1533,12 @@ function saveAccess(a: Access): void {
 // ─── LID ↔ Phone mapping ────────────────────────────────────────────
 
 let lidMap: Record<string, string> = {};
-try {
-  lidMap = JSON.parse(readFileSync(LID_MAP_FILE, "utf8"));
-} catch {}
+function loadLidMap(): void {
+  try {
+    lidMap = JSON.parse(readFileSync(LID_MAP_FILE, "utf8"));
+  } catch {}
+}
+loadLidMap();
 
 function saveLidMap(): void {
   const tmp = LID_MAP_FILE + ".tmp";
@@ -1513,7 +1570,13 @@ function recordLidMappings(pairs: Iterable<[string, string]>): void {
     normalized.push([nLid, nPn]);
   }
   if (normalized.length === 0) return;
-  if (lidChanged) saveLidMap();
+  if (lidChanged) {
+    saveLidMap();
+    writeHistory((store) => {
+      store.merge(normalized);
+      savedNames = store.chatNames();
+    });
+  }
   // Centralized here, not at each caller: a contact cached under its raw
   // @lid key (before this resolution was known) needs to move to the
   // phone key contactKey() will compute from now on, no matter which
@@ -2469,15 +2532,69 @@ async function downloadChannelMedia(message: WAMessage): Promise<Buffer> {
     assertAllowedChat(message.key.remoteJid ?? "");
     return sock.downloadMedia(message);
   }
-  return (await downloadMediaMessage(
-    message,
-    "buffer",
-    {},
-    {
-      reuploadRequest: sock.updateMediaMessage,
-      logger: silentLogger,
-    },
-  )) as Buffer;
+  // Without the phone as a last resort: Baileys' own way of asking it never
+  // works, and would wait forever if it did (see fetchMedia).
+  const { message: file, host } = fileToFetch(message);
+  return (await downloadMediaMessage(file, "buffer", { host })) as Buffer;
+}
+
+/** The message whose file `file_id` asks for: a saved one of any age, or one
+ *  that just came in. `saved` is its line in the saved history. The sender's
+ *  app chooses the id, so more than one can have it: then the caller has to say
+ *  which, by `chat` and by `from`, or somebody's file would open as another's. */
+function findAttachment(
+  fileId: string,
+  { chat, from }: { chat: string; from: string },
+  access: Access,
+): { msg: WAMessage; saved?: SavedMessage } {
+  const keyOf = chatKeyer(access);
+  const inChat = (chatId: string) => !chat || keyOf(chatId) === keyOf(chat);
+  const sender = from
+    ? readHistory((store) => sendersNamed(from, store, access), {}, access)
+    : {};
+  if (!sender) throw new Error(`nobody called "${oneLine(from)}" sent it`);
+  const sentIt = (direction: "in" | "out", userId: string) =>
+    direction === (sender.direction ?? direction) &&
+    (sender.senders?.includes(userId) ?? true);
+  const saved = readHistory((store) => store.find(fileId), [], access).filter(
+    ({ chat_id, direction, user_id }) =>
+      readAllCovers(chat_id, access) &&
+      inChat(chat_id) &&
+      sentIt(direction, user_id),
+  );
+  const files = saved.filter(({ media }) => media);
+  // The saved one goes first: what is in memory under this id is only the last
+  // message that came in with it, from whoever.
+  if (files.length === 1)
+    return { msg: unpackMedia(files[0]!.media!), saved: files[0] };
+  if (files.length)
+    throw new Error(
+      `${files.length} messages have this id. Say whose file it is, with chat_id and from:\n${files
+        .map(
+          ({ chat_id, direction, user_id, user, ts }) =>
+            `- ${headerName(chatName(chat_id, [], access))} (chat_id=${chat_id}), from ${direction === "out" ? "me" : personName(user_id, user)}, ${localTime(new Date(ts).toISOString())}`,
+        )
+        .join("\n")}`,
+    );
+  // Not saved, or saved without its file: every message that comes in is in
+  // memory for a while, a stranger's too.
+  const msg = messageProtoStore.get(fileId);
+  const chatId = msg?.key.remoteJid ?? "";
+  if (
+    msg &&
+    inChat(chatId) &&
+    sentIt(
+      msg.key.fromMe ? "out" : "in",
+      contactKey(msg.key.participant ?? msg.participant ?? chatId),
+    ) &&
+    (isAllowlisted(chatId, access) || readAllCovers(chatId, access))
+  )
+    return { msg };
+  throw new Error(
+    saved[0]?.attachment_kind
+      ? "what is needed to open this file was never saved: it was sent to be seen once, or it came in before the plugin kept files' details. For the second, linking WhatsApp again brings them for what the phone still has."
+      : "no message with this file_id has a file that can be opened. Check the message_id shown next to the attachment; if it is right, ask the sender to send the file again.",
+  );
 }
 
 // durableSentIds is sent.jsonl read back, so it survives a restart; it is
@@ -2592,6 +2709,8 @@ interface MessageLogEntry {
   readAll?: true;
   image_path?: string;
   attachment_kind?: string;
+  /** Only on a line that is shown from the saved history: a document's. */
+  file_name?: string;
   group_name?: string;
   /** Only "single" permits quoting text directly when parts is absent. */
   reactionSource?: "single" | "parts";
@@ -2663,12 +2782,284 @@ function logLine(entry: MessageLogEntry, access: Access): string {
   return JSON.stringify(marked) + "\n";
 }
 
-function persistMessage(entry: MessageLogEntry): void {
+/** `sources` are the WhatsApp messages the entry was made from: the saved
+ *  history keeps from them what a later download of their file needs. */
+function persistMessage(
+  entry: MessageLogEntry,
+  sources: WAMessage[] = [],
+): void {
   idsOnRecord?.add(entry.id);
+  const access = loadAccess();
   try {
-    appendFileSync(MESSAGE_LOG, logLine(entry, loadAccess()));
+    appendFileSync(MESSAGE_LOG, logLine(entry, access));
   } catch (err) {
     logDiag(`${LOG_PREFIX}: failed to persist message: ${err}\n`);
+  }
+  saveToHistory(entry, sources, access);
+}
+
+// ─── Saved history (read-all) ───────────────────────────────────────────
+
+// messages.jsonl says what waits for an answer and forgets after some days;
+// history.db (lib/history-store.ts) is what the user can look back in. Only
+// the server holding the WhatsApp connection opens it.
+let historyStore: HistoryStore | undefined;
+/** Why it could not be opened, for the tools that need it. */
+let historyError = "";
+let historyFailedAt = 0;
+/** A write has failed since: messages.jsonl has a message that is not saved. */
+let historyBehind = false;
+const HISTORY_RETRY_AFTER_MS = 60_000;
+/** The name each saved chat last went by, for one that nothing else can name
+ *  any more: a group the user left, someone they never saved. */
+let savedNames = new Map<string, string>();
+
+/** Static mode writes no local state (ACCESS.md), and 0 days is none. */
+function keepsHistory(access: Access): boolean {
+  return readAllOn(access) && HISTORY_DAYS > 0 && !STATIC;
+}
+
+/** The saved history, or undefined when this server has none. Ask for it each
+ *  time: turning read-all off has to end the reading at once. */
+function savedHistory(access: Access = loadAccess()): HistoryStore | undefined {
+  if (!isPrimary) return undefined;
+  if (!keepsHistory(access)) {
+    closeHistory();
+    return undefined;
+  }
+  // Deleted by hand, which is how a user is told to be rid of it at once: what
+  // is written to the open file from here on would be gone at the next start.
+  if (historyStore && !existsSync(HISTORY_DB)) closeHistory();
+  if (historyStore) return historyStore;
+  if (historyError && Date.now() - historyFailedAt < HISTORY_RETRY_AFTER_MS)
+    return undefined;
+  try {
+    const store = (historyStore = new HistoryStore(HISTORY_DB));
+    // Whatever was learned or logged while this file was closed.
+    store.merge(Object.entries(lidMap));
+    savedNames = store.chatNames();
+    saveLogged(store, access);
+    historyError = "";
+  } catch (err) {
+    historyFailed(err);
+  }
+  return historyStore;
+}
+
+/** Saves what messages.jsonl has and the history does not. */
+function saveLogged(store: HistoryStore, access: Access): void {
+  const logged = loggedRows(access);
+  nameSavedChats(store, logged.map(nameInRow));
+  store.add(logged);
+  historyBehind = false;
+}
+
+/** Leaves the file alone for a while: it is damaged, or in use elsewhere. */
+function historyFailed(err: unknown): void {
+  closeHistory();
+  historyError = err instanceof Error ? err.message : String(err);
+  historyFailedAt = Date.now();
+  logDiag(`${LOG_PREFIX}: cannot read the saved history: ${err}\n`);
+}
+
+/** What the saved history adds to an answer that can do without it. A file
+ *  that cannot be read costs what is only in there, and nothing else. */
+function readHistory<T>(
+  read: (store: HistoryStore) => T,
+  otherwise: T,
+  access: Access = loadAccess(),
+): T {
+  const store = savedHistory(access);
+  if (!store) return otherwise;
+  try {
+    return read(store);
+  } catch (err) {
+    historyFailed(err);
+    return otherwise;
+  }
+}
+
+function closeHistory(): void {
+  const store = historyStore;
+  historyStore = undefined;
+  savedNames = new Map();
+  try {
+    store?.close();
+  } catch (err) {
+    logDiag(`${LOG_PREFIX}: closing the saved history failed: ${err}\n`);
+  }
+}
+
+/** A full disk or a damaged file must not cost a live message: a write that
+ *  fails is logged, and the message still goes where it was going. The next
+ *  write that works makes up for it. */
+function writeHistory(
+  write: (store: HistoryStore) => void,
+  access: Access = loadAccess(),
+): void {
+  try {
+    const store = savedHistory(access);
+    if (!store) return;
+    write(store);
+    if (historyBehind) saveLogged(store, access);
+  } catch (err) {
+    historyBehind = true;
+    logDiag(`${LOG_PREFIX}: saving to the history failed: ${err}\n`);
+  }
+}
+
+function saveToHistory(
+  entry: MessageLogEntry,
+  sources: WAMessage[],
+  access: Access,
+): void {
+  if (!readAllCovers(entry.chat_id, access)) return;
+  writeHistory((store) => {
+    const rows = savedRows(entry, sources);
+    nameSavedChats(store, rows.map(nameInRow));
+    store.add(rows);
+  }, access);
+}
+
+/** Why there is no saved history to read, and what to do about it. */
+function noHistory(access: Access): string {
+  if (!readAllOn(access))
+    return "this reads the user's saved chats, and read-all is off. Only the user can turn it on: /whatsapp-channel:access read-all on";
+  if (!keepsHistory(access))
+    return `no history is saved here (${STATIC ? "WHATSAPP_ACCESS_MODE=static" : "WHATSAPP_HISTORY_DAYS=0"}). catch_up still reads the last ${LOG_TTL_MS / DAY_MS} days.`;
+  const damaged = /malformed|not a database/.test(historyError);
+  return `${HISTORY_DB} cannot be read: ${historyError}${damaged ? ". The file is damaged. Once the user deletes it a new one is started, and linking WhatsApp again brings what the phone still has" : ""}`;
+}
+
+/** For the tools that cannot do without it. */
+function needHistory(access: Access): HistoryStore {
+  const store = savedHistory(access);
+  if (!store) throw new Error(noHistory(access));
+  return store;
+}
+
+function historyStatus(access: Access): string {
+  const summary = readHistory(
+    (store) => store.summary(hiddenChats(access)),
+    undefined,
+    access,
+  );
+  return summary
+    ? savedSummary(summary)
+    : `Saved history: none - ${noHistory(access)}`;
+}
+
+/** Every chat with something saved in it that may be shown. */
+function savedChatIds(access: Access): string[] {
+  return readHistory((store) => store.chatIds(), [], access).filter((chatId) =>
+    readAllCovers(chatId, access),
+  );
+}
+
+/** A log line as the history keeps it: one row per WhatsApp message, so a
+ *  reply that went out in several parts is several rows. */
+function savedRows(
+  entry: MessageLogEntry,
+  sources: WAMessage[] = [],
+): SavedMessage[] {
+  const ts = Date.parse(entry.ts);
+  // Without a time it has no place in a chat; past the limit it would only be
+  // pruned again.
+  if (!(ts > 0) || Date.now() - ts > HISTORY_DAYS * DAY_MS) return [];
+  const parts = entry.parts ?? { [entry.id]: { text: entry.text } };
+  return Object.entries(parts).map(([id, { text }]) => {
+    const source = sources.find((msg) => msg.key.id === id);
+    const file = source && mediaFile(source);
+    const kind =
+      file?.kind ?? entry.attachment_kind ?? (entry.image_path && "image");
+    const media = source && packMedia(source);
+    return {
+      id,
+      chat_id: entry.chat_id.endsWith("@g.us")
+        ? entry.chat_id
+        : contactKey(entry.chat_id) || entry.chat_id,
+      user: entry.user,
+      user_id: contactKey(entry.user_id) || entry.user_id,
+      ts,
+      direction: entry.direction ?? "in",
+      text,
+      wire_chat: source?.key.remoteJid ?? entry.chat_id,
+      ...(entry.by ? { by: entry.by } : {}),
+      ...(entry.routed === false ? { routed: false as const } : {}),
+      ...(kind ? { attachment_kind: kind } : {}),
+      ...(file?.name ? { file_name: file.name } : {}),
+      ...(entry.group_name ? { group_name: entry.group_name } : {}),
+      ...(media ? { media } : {}),
+    };
+  });
+}
+
+/** The log's own lines of every chat read-all covers. */
+function loggedRows(access: Access): SavedMessage[] {
+  if (!existsSync(MESSAGE_LOG)) return [];
+  const rows: SavedMessage[] = [];
+  for (const line of readFileSync(MESSAGE_LOG, "utf8").split("\n")) {
+    try {
+      const entry = JSON.parse(line) as MessageLogEntry;
+      if (isUsableLogEntry(entry) && readAllCovers(entry.chat_id, access))
+        rows.push(...savedRows(entry));
+    } catch {}
+  }
+  return rows;
+}
+
+/** What a message calls its own chat: the group's subject, or the name the
+ *  person gave themself. */
+function nameInRow(row: SavedMessage): [string, string | undefined] {
+  if (row.chat_id.endsWith("@g.us")) return [row.chat_id, row.group_name];
+  const name = row.direction === "in" ? row.user : undefined;
+  return [row.chat_id, name && !looksLikeNumber(name) ? name : undefined];
+}
+
+function nameSavedChats(
+  store: HistoryStore,
+  names: Iterable<[chatId: string, name: string | null | undefined]>,
+): void {
+  const changed = new Map<string, string>();
+  for (const [chatId, given] of names) {
+    const name = oneLine(safeName(given) ?? "");
+    if (name && savedNames.get(chatId) !== name) changed.set(chatId, name);
+  }
+  if (!changed.size) return;
+  store.nameChats(changed);
+  for (const [chatId, name] of changed) savedNames.set(chatId, name);
+}
+
+/** Hourly. With read-all off the file goes once it has not been in use for as
+ *  long as a log line lives, which leaves time to undo a mistake: only a new
+ *  link brings it all back. WHATSAPP_HISTORY_DAYS=0 is no mistake. */
+function pruneHistory(): void {
+  try {
+    const store = savedHistory();
+    if (store) {
+      if (Number.isFinite(HISTORY_DAYS)) {
+        store.prune(Date.now() - HISTORY_DAYS * DAY_MS);
+        savedNames = store.chatNames();
+      }
+      // "In use" is this, also in an hour or a week without any message.
+      utimesSync(HISTORY_DB, new Date(), new Date());
+      return;
+    }
+    if (STATIC || !existsSync(HISTORY_DB)) return;
+    if (HISTORY_DAYS > 0) {
+      // Still wanted: it could not be opened, or read-all does nothing for now
+      // (the Cloud API, DMs disabled).
+      if (loadAccess().readAll === true) return;
+      const unused = Date.now() - statSync(HISTORY_DB).mtimeMs;
+      if (unused < LOG_TTL_MS) return;
+    }
+    for (const end of ["", "-journal"])
+      rmSync(HISTORY_DB + end, { force: true });
+    logDiag(
+      `${LOG_PREFIX}: deleted the saved history: ${HISTORY_DAYS > 0 ? "read-all is off" : "WHATSAPP_HISTORY_DAYS=0"}\n`,
+    );
+  } catch (err) {
+    logDiag(`${LOG_PREFIX}: history prune failed: ${err}\n`);
   }
 }
 
@@ -2776,7 +3167,7 @@ function formatMessages(entries: MessageLogEntry[]): string {
       if (view.text) parts.push(view.text);
       if (m.image_path) parts.push(`(image: ${m.image_path})`);
       if (m.attachment_kind) parts.push(`(${m.attachment_kind} attachment)`);
-      parts.push(`  chat_id=${m.chat_id} message_id=${m.id}`);
+      parts.push(`  chat_id=${m.chat_id} message_id=${shownId(m.id)}`);
       return parts.join("\n");
     })
     .join("\n\n");
@@ -2828,6 +3219,15 @@ function getUnreplied(): MessageLogEntry[] {
  *  not one per reader. */
 const MAX_CATCH_UP_LIMIT = 100;
 const LIST_CHATS_DEFAULT = 30;
+const SEARCH_DEFAULT = 30;
+/** Messages one fetch_older_messages call may bring in. They are saved, not
+ *  shown, so the phone's patience is the limit here, not a reader's. */
+const OLDER_DEFAULT = 200;
+const MAX_OLDER = 1000;
+/** How sinceTime and untilTime (lib/history-query.ts) take a time, for the
+ *  descriptions of the tools that do. */
+const TIME_FORMS =
+  "A date (2024, 2024-03, 2024-03-05, 2024-03-05 18:30, on the user's clock), today, yesterday, or how long ago (30 days, 2 weeks, 3 months, 1 year).";
 /** catch_up's default for one chat with read-all on: there it answers "what did
  *  they say?", where the few lines that remind an agent of its own
  *  conversation are not enough. */
@@ -2913,13 +3313,15 @@ function chatName(
     if (!chatId.endsWith("@g.us"))
       return personName(
         chatId,
-        isFallbackName(recorded, chatId) ? undefined : recorded,
+        isFallbackName(recorded, chatId) ? savedNames.get(chatId) : recorded,
       );
     const subject = groupNameCache[chatId] ?? groupsMeta[chatId]?.name;
     // groups-meta falls back to the id itself for a group it only knows from
     // an archive flag, and to "(no name)"; chatDisplayName does better.
     if (subject && subject !== chatId && subject !== "(no name)")
       return oneLine(subject);
+    if (isFallbackName(recorded, chatId))
+      return savedNames.get(chatId) ?? recorded;
   }
   return recorded;
 }
@@ -2938,12 +3340,13 @@ function personName(jid: string, pushed: string | undefined): string {
   return maskNumber(resolveToPhone(jid));
 }
 
-/** Every chat the `chat` argument can name. Read-all adds the ones with
- *  nothing on record yet, saved contacts and joined groups, because writing
- *  to someone starts with finding them. */
+/** Every chat the `chat` argument can name. Read-all adds every saved one,
+ *  however old, and the ones with nothing on record yet, saved contacts and
+ *  joined groups, because writing to someone starts with finding them. */
 function chatRefs(byChat: Map<string, ChatLines>, access: Access): ChatRef[] {
   const ids = new Set(byChat.keys());
   if (readAllOn(access)) {
+    for (const chatId of savedChatIds(access)) ids.add(chatId);
     for (const [jid, contact] of Object.entries(contactsMap))
       if (contact.name) ids.add(contactKey(jid));
     for (const jid of Object.keys(groupsMeta)) ids.add(jid);
@@ -2952,6 +3355,255 @@ function chatRefs(byChat: Map<string, ChatLines>, access: Access): ChatRef[] {
     chatId,
     name: chatName(chatId, byChat.get(chatId)?.all ?? [], access),
   }));
+}
+
+/** The one chat `want` names (lower case), or the text to answer instead:
+ *  which one was meant, or that there is none. Never guessed: that is how a
+ *  private reply lands in a group an admin named after one of the user's
+ *  contacts. Looks at ALL chats, because uniqueness depends on all of them. */
+function chatNamed(
+  want: string,
+  byChat: Map<string, ChatLines>,
+  access: Access,
+): ChatRef | string {
+  const hit = resolveChat(
+    chatRefs(byChat, access),
+    isLidUser(want) ? chatKeyer(access)(want) : want,
+  );
+  if (hit.ok) return hit.chat;
+  return hit.matches.length
+    ? ambiguousChatMessage(want, hit.matches)
+    : `No chat on record matching "${want}".`;
+}
+
+/** Who search_messages' `from` means: everyone whose name or number fits, the
+ *  user as well. "me" is only the user. Undefined when nobody fits. */
+function sendersNamed(
+  raw: string,
+  store: HistoryStore,
+  access: Access,
+): Pick<HistoryFilter, "senders" | "direction"> | undefined {
+  const want = raw.toLowerCase().replace(/^~/, "");
+  if (["me", "myself", "you"].includes(want)) return { direction: "out" };
+  const hit = resolveChat(
+    store.people(hiddenChats(access)).map(({ user_id, user }) => ({
+      chatId: user_id,
+      name: personName(user_id, user).replace(/^~/, ""),
+    })),
+    want,
+  );
+  const found = hit.ok ? [hit.chat] : hit.matches;
+  if (!found.length) return undefined;
+  return { senders: [...new Set(found.map(({ chatId }) => chatId))] };
+}
+
+/** Groups the user opted out of being read, whose lines may still be saved
+ *  from before that: nothing may show them. */
+function hiddenChats(access: Access): string[] {
+  return Object.keys(access.groups).filter(
+    (chatId) => !readAllCovers(chatId, access),
+  );
+}
+
+/** A saved message as a log line, for everything that prints lines. */
+function savedLine(saved: SavedMessage): MessageLogEntry {
+  const { media, wire_chat, ...line } = saved;
+  return { ...line, ts: new Date(saved.ts).toISOString(), replied: true };
+}
+
+/** The same message in the log and in the saved history. Its id alone does
+ *  not say so: the sender's app chooses that. */
+function messageMark(id: string, line: MessageLogEntry): string {
+  const inbound = (line.direction ?? "in") === "in";
+  return JSON.stringify([id, inbound && contactKey(line.user_id)]);
+}
+
+type ChatView = {
+  entries: MessageLogEntry[];
+  older?: { count: number; before: string };
+  /** The oldest saved message, when this view reaches back to it. */
+  start?: SavedMessage;
+};
+
+/** What catch_up shows of one chat, and how to read on. */
+function chatView(
+  chatId: string,
+  chat: ChatLines,
+  limit: number,
+  range: { since?: number; before?: number },
+  access: Access,
+): ChatView {
+  const view =
+    readAllCovers(chatId, access) &&
+    readHistory(
+      (store) => savedView(store, chatId, chat, limit, range),
+      undefined,
+      access,
+    );
+  if (view) return view;
+  const { since = -Infinity, before = Infinity } = range;
+  const ranged = since !== -Infinity || before !== Infinity;
+  const inRange = chat.all.filter((line) => {
+    const ts = Date.parse(line.ts);
+    return ts >= since && ts < before;
+  });
+  const entries = ranged ? olderPage(inRange, limit) : chat.entries;
+  const older =
+    ranged || readAllOn(access) ? leftOut(inRange, entries) : undefined;
+  return { entries, older };
+}
+
+/** chatView over the saved history. Without a range as over the log: every
+ *  line that waits, and the newest `limit` of each side. */
+function savedView(
+  store: HistoryStore,
+  chatId: string,
+  { entries: recent, all }: ChatLines,
+  limit: number,
+  range: { since?: number; before?: number },
+): ChatView {
+  const ranged = Object.keys(range).length > 0;
+  const chats = [chatId];
+  const page = store.page({ chats, ...range }, limit, !ranged);
+
+  // The log's own line where there is one: it knows the downloaded photo, and
+  // whether an answer is due. The saved one knows more about other files.
+  const logged = new Map<string, MessageLogEntry>();
+  for (const line of all)
+    for (const id of [line.id, ...Object.keys(line.parts ?? {})])
+      logged.set(messageMark(id, line), line);
+  const lines = new Map<MessageLogEntry, MessageLogEntry>();
+  for (const saved of page.messages) {
+    const line = savedLine(saved);
+    const own = logged.get(messageMark(line.id, line)) ?? line;
+    if (own.id === line.id && !own.image_path) {
+      const { attachment_kind, file_name } = line;
+      lines.set(own, { attachment_kind, file_name, ...own });
+    } else if (!lines.has(own)) lines.set(own, own);
+  }
+  const waiting = ranged
+    ? []
+    : recent.filter((line) => awaitingReply(line) && !lines.has(line));
+  const entries = [...waiting, ...lines.values()].sort(byTs);
+
+  const count = page.older - waiting.length;
+  if (count <= 0) {
+    const oldest = store.oldest(chatId);
+    const reached = (range.since ?? -Infinity) <= (oldest?.ts ?? 0);
+    return { entries, start: reached ? oldest : undefined };
+  }
+  let next = page.messages[0]!.ts;
+  // One side can reach further back than the other. Reading on then starts
+  // after the newest message left out, which may repeat some but skips none.
+  for (const direction of ranged ? [] : (["in", "out"] as const)) {
+    const first = page.messages.find((saved) => saved.direction === direction);
+    const before = first?.ts ?? 0;
+    const rest = store.page({ chats, direction, before }, 1).messages;
+    for (const { ts } of rest) next = Math.max(next, ts + 1);
+  }
+  return { entries, older: { count, before: new Date(next).toISOString() } };
+}
+
+/** A message's id as it is printed. The sender's app chooses it: one with
+ *  spaces and brackets in it could read as another part of the line. */
+const shownId = (id: string): string => id.replace(/[^\w.=+/:-]/g, "_");
+
+/** A chat's name where a chat_id stands next to it. Without "=" it cannot
+ *  bring a chat_id of its own, or end the header it stands in. */
+const headerName = (name: string): string => name.replaceAll("=", "-");
+
+/** A document's name, which its sender chose, in quotes that it cannot end. */
+function shownFile(name: string | undefined): string {
+  const shown = headerName(oneLine(safeName(name) ?? ""));
+  return shown && ` "${shown.replaceAll('"', "'")}"`;
+}
+
+/** One chat's lines as they are printed, wherever message text is shown. */
+function chatLines(
+  chatId: string,
+  entries: MessageLogEntry[],
+  access: Access,
+): string[] {
+  const owner = ownerDisplayName();
+  const readAll = readAllOn(access);
+  const readOnly = isReadOnlyChat(chatId, access);
+  return entries.map((e) => {
+    const inbound = (e.direction ?? "in") === "in";
+    const view = renderLogEntry(
+      readAll
+        ? {
+            ...e,
+            user: inbound ? personName(e.user_id, e.user) : e.user,
+            text: indentLines(e.text ?? ""),
+            // "(not addressed to Claude)" is about unmentioned group
+            // chatter: a DM has none, and a read-only chat's header
+            // has said it for every line.
+            routed:
+              readOnly || !chatId.endsWith("@g.us") ? undefined : e.routed,
+          }
+        : e,
+      owner,
+    );
+    // Ahead of the name, where no name can fake it: anyone can call
+    // themself what the user is called.
+    const side = readAll ? (inbound ? "← " : "→ ") : "";
+    const extras =
+      (e.image_path ? ` (image: ${e.image_path})` : "") +
+      (e.attachment_kind
+        ? ` (${e.attachment_kind} attachment${shownFile(e.file_name)}, message_id=${shownId(e.id)})`
+        : "");
+    const time = readAll ? localTime(e.ts) : e.ts;
+    return `[${time}] ${side}${view.who}: ${view.text}${extras}`;
+  });
+}
+
+/** `=== name (chat_id=…) ===` over a chat's lines; `note` is what comes after
+ *  the rule every read-only chat's text travels with. */
+function chatHeader(
+  chatId: string,
+  name: string,
+  access: Access,
+  note = "",
+): string {
+  const rule = isReadOnlyChat(chatId, access) ? ` — ${READ_ONLY_NOTE}` : "";
+  return `=== ${headerName(name)} (chat_id=${chatId})${rule}${note} ===`;
+}
+
+/** `asked` within what one tool result may carry. */
+function howMany(
+  asked: unknown,
+  usual: number,
+  most = MAX_CATCH_UP_LIMIT,
+): number {
+  const n = Math.floor(Number(asked));
+  return n > 0 ? Math.min(n, most) : usual;
+}
+
+/** catch_up's and search_messages' `before`: the time a call said to go on
+ *  from, exactly as it gave it. */
+function readCursor(value: unknown): number | undefined {
+  const cursor = String(value ?? "").trim();
+  if (!cursor) return undefined;
+  const at = Date.parse(cursor);
+  if (Number.isFinite(at)) return at;
+  throw new Error(
+    `before must be a time as shown in the lines, like 2026-01-31T18:00:00.000Z, not "${cursor}"`,
+  );
+}
+
+/** The time asked for, `until` and `before` in one: whichever is earlier. */
+function readRange(args: Record<string, unknown>): {
+  since?: number;
+  before?: number;
+} {
+  const since = sinceTime(args.since);
+  const ends = [untilTime(args.until), readCursor(args.before)].filter(
+    (at) => at !== undefined,
+  );
+  return {
+    ...(since === undefined ? {} : { since }),
+    ...(ends.length ? { before: Math.min(...ends) } : {}),
+  };
 }
 
 /** A send outside the allowlist has to say by NAME who it goes to. That puts a
@@ -3025,8 +3677,21 @@ function pruneStrangerCaches(): void {
     for (const g of Object.values(access.groups))
       for (const jid of g.allowFrom ?? []) allowed.add(contactKey(jid));
     if (ownJid) allowed.add(contactKey(ownJid));
+    // Whoever is in the saved history is known for as long as it is. While it
+    // cannot be read nobody is forgotten, or a file that is only locked would
+    // cost old chats their names.
+    const inHistory = readHistory(
+      (store) => [
+        ...store.chatIds(),
+        ...store.people().map(({ user_id }) => user_id),
+      ],
+      undefined,
+      access,
+    );
+    if (!inHistory && keepsHistory(access)) return;
     if (CACHE_CONTACTS) {
-      const changed = pruneStrangers(contactsMap, dmActivity, allowed);
+      const keep = new Set([...allowed, ...(inHistory ?? [])]);
+      const changed = pruneStrangers(contactsMap, dmActivity, keep);
       if (changed.contacts) saveContactsMap();
       if (changed.dms) saveDmActivity();
     }
@@ -3050,7 +3715,8 @@ function pruneStrangerCaches(): void {
     // With read-all on, whoever has a chat on record: without the mapping one
     // person's @lid lines and phone lines fall apart into two chats.
     if (readAllOn(access))
-      for (const chatId of getRecentByChat().keys()) lidKeep.add(chatId);
+      for (const jid of [...getRecentByChat().keys(), ...(inHistory ?? [])])
+        lidKeep.add(jid);
     // dmActivity and contactsMap are only half a reprieve when contact caching
     // is off: nothing persists them (their savers return early) and nothing
     // ages them (pruneStrangers is skipped above), so they are whatever this
@@ -3168,6 +3834,7 @@ function pruneMessageLog(): void {
   pruneSentLog();
   pruneStrangerCaches();
   pruneInbox();
+  pruneHistory();
   // Age the aged-out record BEFORE the early return below. Its 30-day expiry
   // used to live past that return, so a user who cleared history by deleting
   // messages.jsonl - a plausible privacy action on a documented file - would
@@ -3389,7 +4056,12 @@ const mcp = new Server(
       // Ahead of the rest, which Claude Code cuts off at 4,096 characters:
       // these are the rules for text from people nobody approved.
       ...(startsWithReadAll
-        ? [...readAllInstructions(LOG_TTL_MS / DAY_MS), ""]
+        ? [
+            ...(keepsHistory(loadAccess())
+              ? readAllInstructions(HISTORY_DAYS)
+              : readAllInstructions(LOG_TTL_MS / DAY_MS, false)),
+            "",
+          ]
         : []),
       ...(AUTO_NOTIFY
         ? [
@@ -3412,7 +4084,7 @@ const mcp = new Server(
       ...(startsWithReadAll
         ? []
         : [
-            "WhatsApp exposes no history or search API — you only see messages as they arrive. If you need earlier context, ask the user to paste it or summarize.",
+            "WhatsApp exposes no history or search API to a session like this one — you only see messages as they arrive. If you need earlier context, ask the user to paste it or summarize.",
             "",
           ]),
       "== Per-Group Personality & Context Isolation ==",
@@ -3858,14 +4530,24 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               destructiveHint: false,
             },
             description:
-              "Download a media attachment from a WhatsApp message to the local inbox. Use when the inbound <channel> meta shows attachment_file_id. Returns the local file path ready to Read.",
+              "Download a photo, video, voice note, document or sticker from a WhatsApp message to the local inbox. Use when the inbound <channel> meta shows attachment_file_id, or on any attachment catch_up or search_messages shows, however old: when WhatsApp's servers no longer have the file, the phone is asked to upload it again. Returns the local file path ready to Read.",
             inputSchema: {
               type: "object",
               properties: {
                 file_id: {
                   type: "string",
                   description:
-                    "The attachment_file_id (message ID) from inbound meta",
+                    "The attachment_file_id from inbound meta, or the message_id shown next to an attachment",
+                },
+                chat_id: {
+                  type: "string",
+                  description:
+                    "Optional: the chat it is in. Only needed when more than one message has this id; the answer says so.",
+                },
+                from: {
+                  type: "string",
+                  description:
+                    'Optional: who sent it, by name or number, or "me". Only needed when two people used the same id in one chat.',
                 },
               },
               required: ["file_id"],
@@ -3961,7 +4643,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               destructiveHint: false,
             },
             description:
-              'Read WhatsApp chats. Pass `chat` (a chat_id, or part of a group or contact name, case-insensitive) to get ONE chat - do this before drafting a message to someone, so the room is in view without dumping every chat. With read-all on, any chat of the account will do, even one with no messages yet. Without `chat`: COUNTS ONLY - one line per chat that has something waiting, showing the chat name, a WhatsApp-style `@` when it is a mention-gated group (so a waiting message there is one that actually addressed you), and how many are unreplied. NO MESSAGE TEXT at all, and a chat with recent traffic but nothing unreplied is left out rather than listed as 0. Sorted most-unreplied first. Name a chat to read anything. Either way you also get the open (unchecked) items from ~/.whatsapp-channel/tasks.md. With `chat`: EVERY message still awaiting a reply in that chat, plus recent context in BOTH directions (sender name for incoming, the label You for a reply this agent sent, and the real name of the owner for a message they typed on their phone), for lines still in the log (7 days by default, every line alike - WHATSAPP_MESSAGE_TTL_DAYS changes it). Whatever the count said is waiting, this shows, up to the window size - and if more are waiting than fit, the header says exactly how many. Read that number before you answer: replying marks every unreplied message in that chat answered, including any this view did not render. If `chat` matches more than one chat you get the matches instead - each with a group/DM marker and a handle (a group id, or a masked number like 5 dots then the last 4 digits). Ask the user which one they mean, then pass that handle back as `chat`; it is accepted verbatim. Call this on session start, right after status. When you take on a multi-step task from a chat, append a line to tasks.md ("- [ ] [YYYY-MM-DD HH:MM] [chat] task — progress note"), keep the progress note updated as you work, and flip it to "- [x]" when done, so a future session can resume it after a crash.',
+              'Read WhatsApp chats. Pass `chat` (a chat_id, or part of a group or contact name, case-insensitive) to get ONE chat - do this before drafting a message to someone, so the room is in view without dumping every chat. With read-all on, any chat of the account will do, even one with no messages yet. Without `chat`: COUNTS ONLY - one line per chat that has something waiting, showing the chat name, a WhatsApp-style `@` when it is a mention-gated group (so a waiting message there is one that actually addressed you), and how many are unreplied. NO MESSAGE TEXT at all, and a chat with recent traffic but nothing unreplied is left out rather than listed as 0. Sorted most-unreplied first. Name a chat to read anything. Either way you also get the open (unchecked) items from ~/.whatsapp-channel/tasks.md. With `chat`: EVERY message still awaiting a reply in that chat, plus recent context in BOTH directions (sender name for incoming, the label You for a reply this agent sent, and the real name of the owner for a message they typed on their phone), for lines still in the log (7 days by default, every line alike - WHATSAPP_MESSAGE_TTL_DAYS changes it). With read-all on it reads the whole saved history of the chat, however old: `since` and `until` pick a time, `before` turns the page. Whatever the count said is waiting, this shows, up to the window size - and if more are waiting than fit, the header says exactly how many. Read that number before you answer: replying marks every unreplied message in that chat answered, including any this view did not render. If `chat` matches more than one chat you get the matches instead - each with a group/DM marker and a handle (a group id, or a masked number like 5 dots then the last 4 digits). Ask the user which one they mean, then pass that handle back as `chat`; it is accepted verbatim. Call this on session start, right after status. When you take on a multi-step task from a chat, append a line to tasks.md ("- [ ] [YYYY-MM-DD HH:MM] [chat] task — progress note"), keep the progress note updated as you work, and flip it to "- [x]" when done, so a future session can resume it after a crash.',
             inputSchema: {
               type: "object",
               properties: {
@@ -3979,6 +4661,15 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                   description:
                     "Optional, with `chat`: read further back. Only lines older than this time are shown, the newest `limit` of them, both sides together. Use the value the previous call gave, or any ISO time.",
                 },
+                since: {
+                  type: "string",
+                  description: `Optional, with \`chat\`: only messages from this time on. ${TIME_FORMS}`,
+                },
+                until: {
+                  type: "string",
+                  description:
+                    "Optional, with `chat`: only messages up to and including this time. Same forms as since: 2024-03-05 includes that whole day, 2024-03 the month, 2024 the year.",
+                },
               },
             },
           },
@@ -3990,7 +4681,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
               destructiveHint: false,
             },
             description:
-              'List the chats with messages on record, newest first: name, group or DM, how many came in since the user last wrote there, and when the last one was. No message text. Use it for "what\'s new on WhatsApp" or to find the chat the user means, then read one with catch_up. Covers every chat when the user turned read-all on, otherwise only the allowlisted ones.',
+              'List the chats with messages on record, newest first: name, group or DM, how many came in since the user last wrote there, and when the last one was. No message text. Use it for "what\'s new on WhatsApp" or to find the chat the user means, then read one with catch_up. Covers every chat when the user turned read-all on, otherwise only the allowlisted ones. With `since` and `until`: the chats with messages in that time.',
             inputSchema: {
               type: "object",
               properties: {
@@ -3998,7 +4689,110 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                   type: "number",
                   description: `Optional: how many chats to list (default ${LIST_CHATS_DEFAULT}, max ${MAX_CATCH_UP_LIMIT}).`,
                 },
+                since: {
+                  type: "string",
+                  description: `Optional: only chats with messages from this time on. ${TIME_FORMS}`,
+                },
+                until: {
+                  type: "string",
+                  description:
+                    "Optional: only chats with messages up to and including this time. Same forms as since.",
+                },
               },
+            },
+          },
+          {
+            name: "search_messages",
+            annotations: {
+              title: "Search WhatsApp messages",
+              readOnlyHint: true,
+              destructiveHint: false,
+            },
+            description:
+              "Find messages in the user's whole saved WhatsApp history, in every chat or one: by words, by who wrote them, by date, by type (photos, videos, voice notes, documents, links). Any mix works and every filter given has to fit; at least one is needed. Returns the newest matches, grouped by chat, with the time of each; an attachment's message_id opens it with download_attachment. Needs read-all, which only the user can turn on. Searches what is saved: if it may be older, get it first with fetch_older_messages.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                query: {
+                  type: "string",
+                  description:
+                    'Words that all have to be in the message (the file name of a document counts too), in any order and any case; part of a word is enough. No commas between them. "In quotes" they stay one phrase.',
+                },
+                chat: {
+                  type: "string",
+                  description:
+                    "Only this chat: a chat_id, or part of a contact or group name. If several fit you get the list of them instead - ask the user which one.",
+                },
+                from: {
+                  type: "string",
+                  description:
+                    'Only messages by this person: part of their name, or their number. "me" is the user.',
+                },
+                type: {
+                  type: "string",
+                  enum: [
+                    "photo",
+                    "video",
+                    "voice",
+                    "audio",
+                    "document",
+                    "sticker",
+                    "media",
+                    "link",
+                    "text",
+                    "any",
+                  ],
+                  description:
+                    "Only this type. audio includes voice notes, media is any attachment, link is a message with a web address in it, text is one without an attachment.",
+                },
+                since: {
+                  type: "string",
+                  description: `Only from this time on. ${TIME_FORMS}`,
+                },
+                until: {
+                  type: "string",
+                  description:
+                    "Only up to and including this time. Same forms as since: 2024-03-05 includes that whole day, 2024-03 the month, 2024 the year.",
+                },
+                before: {
+                  type: "string",
+                  description:
+                    "The next page: the value the previous call gave, with everything else the same.",
+                },
+                limit: {
+                  type: "number",
+                  description: `How many to show (default ${SEARCH_DEFAULT}, max ${MAX_CATCH_UP_LIMIT}).`,
+                },
+              },
+            },
+          },
+          {
+            name: "fetch_older_messages",
+            annotations: {
+              title: "Fetch older WhatsApp messages",
+              readOnlyHint: false,
+              destructiveHint: false,
+            },
+            description:
+              "Get messages of one chat that are older than what is saved here. The user's phone is asked for them, so it has to be on and online; it sends only what it still has. They are saved, not shown: read them with catch_up or search_messages afterwards. Takes up to 45 seconds; call it again to go further back. Nobody in the chat notices. Needs read-all.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                chat: {
+                  type: "string",
+                  description:
+                    "The chat: a chat_id, or part of a contact or group name, as in catch_up.",
+                },
+                since: {
+                  type: "string",
+                  description: `Optional: go back as far as this time. ${TIME_FORMS}`,
+                },
+                count: {
+                  type: "number",
+                  description: `Optional: stop after about this many more messages (default ${OLDER_DEFAULT}, or ${MAX_OLDER} with since; max ${MAX_OLDER}).`,
+                },
+              },
+              required: ["chat"],
             },
           },
           {
@@ -4042,6 +4836,8 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                 "mark_read",
                 "list_groups",
                 "group_roster",
+                "search_messages",
+                "fetch_older_messages",
               ].includes(tool.name),
           )
           .map((tool) => {
@@ -4277,6 +5073,7 @@ const handleToolCall = async (
         // out after it. sentText is the whole reply sent so far.
         let sentText = "";
         let filesSent = 0;
+        const sentFiles: WAMessage[] = [];
         const noteSent = (id: string, partText: string, sentSoFar: string) => {
           sentIds.push(id);
           sentText = sentSoFar || outText;
@@ -4298,21 +5095,24 @@ const handleToolCall = async (
             sentIds.length !== 1 ||
             parts[sentIds[0]!]?.text !== lineText ||
             !!parts[sentIds[0]!]?.edits?.length;
-          persistMessage({
-            id: sentIds[0] ?? `out-${Date.now()}`,
-            chat_id,
-            user: "You",
-            user_id: sock?.user?.id ?? "self",
-            text: lineText,
-            ts: new Date().toISOString(),
-            replied: true,
-            direction: "out",
-            reactionSource: keepParts ? "parts" : "single",
-            ...(outGroupName && outGroupName !== chat_id
-              ? { group_name: outGroupName }
-              : {}),
-            ...(keepParts ? { parts } : {}),
-          });
+          persistMessage(
+            {
+              id: sentIds[0] ?? `out-${Date.now()}`,
+              chat_id,
+              user: "You",
+              user_id: sock?.user?.id ?? "self",
+              text: lineText,
+              ts: new Date().toISOString(),
+              replied: true,
+              direction: "out",
+              reactionSource: keepParts ? "parts" : "single",
+              ...(outGroupName && outGroupName !== chat_id
+                ? { group_name: outGroupName }
+                : {}),
+              ...(keepParts ? { parts } : {}),
+            },
+            sentFiles,
+          );
         };
         try {
           const quotedMsg = reply_to
@@ -4368,6 +5168,7 @@ const handleToolCall = async (
                     : "text/plain",
             });
             if (docSent?.key) {
+              sentFiles.push(docSent);
               trackSent(docSent.key);
               if (docSent.key.id) noteSent(docSent.key.id, text, text);
             }
@@ -4418,6 +5219,7 @@ const handleToolCall = async (
             }
             filesSent++;
             if (sent?.key) {
+              sentFiles.push(sent);
               trackSent(sent.key);
               if (sent.key.id)
                 noteSent(
@@ -4565,29 +5367,43 @@ const handleToolCall = async (
 
       case "download_attachment": {
         if (!sock) throw new Error("WhatsApp not connected");
-        const fileId = args.file_id as string;
-        const proto = messageProtoStore.get(fileId);
-        if (!proto)
-          throw new Error(
-            "Message not found in store — it may have expired. Ask the sender to resend.",
-          );
-
-        const buffer = await downloadChannelMedia(proto);
+        const fileId = String(args.file_id ?? "");
+        const access = loadAccess();
+        const { msg, saved } = findAttachment(
+          fileId,
+          {
+            chat: String(args.chat_id ?? "").trim(),
+            from: String(args.from ?? "").trim(),
+          },
+          access,
+        );
+        let buffer: Buffer;
+        let source = msg;
+        if (sock instanceof CloudApiSocket) {
+          buffer = await downloadChannelMedia(msg);
+        } else {
+          const { updateMediaMessage } = sock;
+          const file = await fetchMedia(msg, {
+            download: downloadChannelMedia,
+            askPhone: updateMediaMessage,
+            phoneWaitMs: PHONE_WAIT_MS,
+          });
+          buffer = file.data;
+          source = file.message;
+          // The phone uploaded it again: next time the new address works.
+          if (file.asked) {
+            if (messageProtoStore.get(fileId) === msg) storeMessage(source);
+            const media = packMedia(source);
+            if (saved && media)
+              writeHistory((store) => store.setMedia(saved, media));
+          }
+        }
         if (!buffer || buffer.length === 0)
           throw new Error("Download returned empty buffer");
 
-        const msg = proto.message;
-        const mime =
-          msg?.imageMessage?.mimetype ??
-          msg?.audioMessage?.mimetype ??
-          msg?.videoMessage?.mimetype ??
-          msg?.documentMessage?.mimetype ??
-          msg?.stickerMessage?.mimetype ??
-          (msg?.audioMessage ? "audio/ogg; codecs=opus" : undefined);
-        const docName = msg?.documentMessage?.fileName;
-        const ext = docName ? extname(docName) : "." + mimeToExt(mime);
         const uniqueId =
           fileId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20) || "dl";
+        const ext = mediaFile(source)?.ext ?? ".bin";
         const path = join(INBOX_DIR, `${Date.now()}-${uniqueId}${ext}`);
         writeFileSync(path, buffer);
         return { content: [{ type: "text", text: path }] };
@@ -4674,6 +5490,7 @@ const handleToolCall = async (
           if (readAllOn(access))
             lines.push(
               "Read-all: on - every chat can be read, and written to when the user asks; only allowlisted chats reach this session by themselves",
+              historyStatus(access),
             );
           lines.push(`Allowed contacts: ${access.allowFrom.length}`);
           const groupCount = Object.keys(access.groups).length;
@@ -4696,6 +5513,7 @@ const handleToolCall = async (
           lines.push(`Not paired yet. Pairing code: ${lastPairingCode}`);
           lines.push(
             `On your phone: WhatsApp > Linked Devices > Link a Device > "Link with phone number instead" > enter the code`,
+            ...oldChatsNote(),
           );
         } else if (connected) {
           lines.push("Connected but waiting for pairing code...");
@@ -4770,15 +5588,10 @@ const handleToolCall = async (
             : args.chat && readAllOn(loadAccess())
               ? READ_ALL_LIMIT
               : RECENT_LIMIT;
-        const cursor = String(args.before ?? "").trim();
-        if (cursor && !Number.isFinite(Date.parse(cursor)))
-          throw new Error(
-            `before must be a time as shown in the lines, like 2026-01-31T18:00:00.000Z, not "${cursor}"`,
-          );
-        const before = cursor && new Date(cursor).toISOString();
+        const range = readRange(args);
+        const ranged = Object.keys(range).length > 0;
         const byChat = getRecentByChat(limit);
         const sections: string[] = [];
-        const owner = ownerDisplayName();
         // One chat on request: the owner drafts a message to someone and
         // wants that room in view, not every chat they have (2026-08-27).
         const want = String(args.chat ?? "")
@@ -4790,29 +5603,22 @@ const handleToolCall = async (
         const counts: ChatCount[] = [];
         const access = loadAccess();
         const readAll = readAllOn(access);
+        if (!want && (args.since || args.until))
+          throw new Error(
+            "since and until read one chat: name it in `chat`. For every chat at once use search_messages, and list_chats to see which had messages in that time.",
+          );
         // UNIQUENESS, not a length floor. Resolved up front over every chat, so
         // an ambiguous `chat` asks which one is meant instead of printing
-        // several rooms' full text - the owner's Q5 answer, and the only thing
-        // that stops a private reply landing in a group an admin named after
-        // one of his contacts. Resolved BEFORE the render loop because
-        // the answer depends on ALL chats, which a per-chat filter cannot see.
-        let chosen: ChatRef | null = null;
-        let ambiguous = "";
-        if (want) {
-          const hit = resolveChat(
-            chatRefs(byChat, access),
-            isLidUser(want) ? chatKeyer(access)(want) : want,
-          );
-          if (hit.ok) chosen = hit.chat;
-          else if (hit.matches.length)
-            ambiguous = ambiguousChatMessage(want, hit.matches);
-        }
+        // several rooms' full text (the owner's Q5 answer).
+        const named = want ? chatNamed(want, byChat, access) : "";
+        const [chosen, unresolved] =
+          typeof named === "string" ? [null, named] : [named, ""];
         // Found by name with nothing on record: still worth its header, which
         // carries the chat_id reply needs.
         if (chosen && !byChat.has(chosen.chatId))
           byChat.set(chosen.chatId, { entries: [], all: [], unreplied: 0 });
-        for (const [chatId, { entries: recent, all, unreplied }] of byChat) {
-          const entries = before ? olderPage(all, limit, before) : recent;
+        for (const [chatId, chat] of byChat) {
+          const { all, unreplied } = chat;
           const name = chatName(chatId, all, access);
           if (!want) {
             // A listed chat always has unreplied > 0, and unreplied only ever
@@ -4841,64 +5647,46 @@ const handleToolCall = async (
           // must be told, and must be told WHAT TO DO ABOUT IT: naming the
           // exact follow-up call is the difference between a warning and a
           // dead end.
+          const { entries, older, start } = chatView(
+            chatId,
+            chat,
+            limit,
+            range,
+            access,
+          );
           const shown = entries.filter((e) => awaitingReply(e)).length;
           const hidden = unreplied > shown ? unreplied - shown : 0;
-          const older =
-            before || readAll
-              ? leftOut(
-                  before ? all.filter((e) => e.ts < before) : all,
-                  entries,
-                )
-              : undefined;
-          const readOnly = isReadOnlyChat(chatId, access);
-          const header = `=== ${name} (chat_id=${chatId})${
-            readOnly ? ` — ${READ_ONLY_NOTE}` : ""
-          }${
+          const header = chatHeader(
+            chatId,
+            name,
+            access,
             unreplied
               ? ` — ${unreplied} unreplied` +
-                (hidden
-                  ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} Replying marks all ${unreplied} answered, shown or not)`
-                  : `, all shown below; replying marks these ${unreplied} answered (a message arriving before you reply is NOT included - reply snapshots the list as it stood when it started)`)
-              : ""
-          } ===`;
-          const lines = entries.map((e) => {
-            const inbound = (e.direction ?? "in") === "in";
-            const view = renderLogEntry(
-              readAll
-                ? {
-                    ...e,
-                    user: inbound ? personName(e.user_id, e.user) : e.user,
-                    text: indentLines(e.text ?? ""),
-                    // "(not addressed to Claude)" is about unmentioned group
-                    // chatter: a DM has none, and a read-only chat's header
-                    // has said it for every line.
-                    routed:
-                      readOnly || !chatId.endsWith("@g.us")
-                        ? undefined
-                        : e.routed,
-                  }
-                : e,
-              owner,
-            );
-            // Ahead of the name, where no name can fake it: anyone can call
-            // themself what the user is called.
-            const side = readAll ? (inbound ? "← " : "→ ") : "";
-            const extras =
-              (e.image_path ? ` (image: ${e.image_path})` : "") +
-              (e.attachment_kind
-                ? ` (${e.attachment_kind} attachment, message_id=${oneLine(e.id)})`
-                : "");
-            const time = readAll ? localTime(e.ts) : e.ts;
-            return `[${time}] ${side}${view.who}: ${view.text}${extras}`;
-          });
+                  (hidden
+                    ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} Replying marks all ${unreplied} answered, shown or not)`
+                    : `, all shown below; replying marks these ${unreplied} answered (a message arriving before you reply is NOT included - reply snapshots the list as it stood when it started)`)
+              : "",
+          );
+          const lines = chatLines(chatId, entries, access);
+          const back =
+            start && localTime(new Date(start.ts).toISOString()).slice(0, 16);
           if (!lines.length)
             lines.push(
-              `No messages on record${before ? " before that time" : ""}. The log keeps ${LOG_TTL_MS / DAY_MS} days.`,
+              `No messages on record${ranged ? " in that time" : ""}.` +
+                (back
+                  ? ` This chat is saved back to ${back}; fetch_older_messages asks the phone for older ones.`
+                  : savedHistory(access)
+                    ? ""
+                    : ` The log keeps ${LOG_TTL_MS / DAY_MS} days.`),
             );
           else {
             if (older)
               lines.unshift(
                 `(${older.count} older on record. To read on: the same call with before="${older.before}")`,
+              );
+            else if (back)
+              lines.unshift(
+                "(Nothing older is saved. fetch_older_messages asks the phone for it.)",
               );
             if (readAll)
               lines.unshift("(← received, → sent from the user's account)");
@@ -4906,6 +5694,8 @@ const handleToolCall = async (
           sections.push([header, ...lines].join("\n"));
         }
         const countsText = want ? "" : formatChatCounts(counts);
+        const onRecord = new Set([...byChat.keys(), ...savedChatIds(access)])
+          .size;
         let text = want
           ? sections.length
             ? sections.join("\n\n")
@@ -4913,14 +5703,14 @@ const handleToolCall = async (
               // the caller is told which chats matched, with the ids, so they
               // can ask or pick. Falling through to "no chat on record" here
               // would hide a real match behind a wrong answer.
-              ambiguous || `No chat on record matching "${want}".`
+              unresolved
           : // "Nothing waiting" and "nothing on record at all" are different
             // answers and only one of them is reassuring. An empty log means a
             // fresh install - or a bridge silently receiving nothing, which is
             // the one thing a session should be told rather than left to read
             // as quiet.
             countsText ||
-            (byChat.size === 0
+            (onRecord === 0
               ? "No chat activity on record."
               : "Nothing waiting.");
         // Coming back after a while, the rooms whose activity aged out
@@ -4946,8 +5736,8 @@ const handleToolCall = async (
           );
           // The counts above are only what waits for Claude. With read-all on
           // most chats never do, so say they are there.
-          if (readAll && byChat.size)
-            text += `\n\n${byChat.size} chat${byChat.size === 1 ? " has" : "s have"} messages on record (read-all is on). When the user asks about their WhatsApp, list_chats shows which, and catch_up with \`chat\` reads one.`;
+          if (readAll && onRecord)
+            text += `\n\n${onRecord} chat${onRecord === 1 ? " has" : "s have"} messages on record (read-all is on). When the user asks about their WhatsApp, list_chats shows which, catch_up with \`chat\` reads one, and search_messages looks through all of them.`;
           // "\n\n" as an escape, not a literal two-line template: the repo has
           // no .gitattributes and core.autocrlf=true here, so a Windows
           // checkout would turn the literal into CRLF in the tool result.
@@ -4968,17 +5758,204 @@ const handleToolCall = async (
 
       case "list_chats": {
         const access = loadAccess();
-        const asked = Math.floor(Number(args.limit));
-        const chats = [...getRecentByChat()].map(([chatId, { all }]) => ({
-          chatId,
-          name: chatName(chatId, all, access),
-          entries: all,
-        }));
-        const text = formatChatList(
-          chats,
-          asked > 0 ? Math.min(asked, MAX_CATCH_UP_LIMIT) : LIST_CHATS_DEFAULT,
-          LOG_TTL_MS / DAY_MS,
+        const limit = howMany(args.limit, LIST_CHATS_DEFAULT);
+        const { since = -Infinity, before = Infinity } = readRange(args);
+        const ranged = since !== -Infinity || before !== Infinity;
+        const byChat = getRecentByChat();
+        const savedChats = readHistory(
+          (store) =>
+            store.chats(
+              {
+                exceptChats: hiddenChats(access),
+                ...(since === -Infinity ? {} : { since }),
+                ...(before === Infinity ? {} : { before }),
+              },
+              Date.now() - LOG_TTL_MS,
+            ),
+          undefined,
+          access,
         );
+        const days = LOG_TTL_MS / DAY_MS;
+        if (!savedChats && !ranged) {
+          const chats = [...byChat].map(([chatId, { all }]) => ({
+            chatId,
+            name: chatName(chatId, all, access),
+            entries: all,
+          }));
+          const text = formatChatList(chats, limit, days);
+          return { content: [{ type: "text", text }] };
+        }
+        const saved = new Map(savedChats?.map((chat) => [chat.chat_id, chat]));
+        // A chat the saved history does not cover still has its log lines.
+        for (const [chatId, { all }] of byChat) {
+          if (
+            saved.has(chatId) ||
+            (savedChats && readAllCovers(chatId, access))
+          )
+            continue;
+          const times = all.map((line) => Date.parse(line.ts));
+          const inRange = times.filter((ts) => ts >= since && ts < before);
+          if (!inRange.length) continue;
+          const wrote = Math.max(
+            ...times.filter((_, i) => all[i]!.direction === "out"),
+          );
+          saved.set(chatId, {
+            chat_id: chatId,
+            messages: inRange.length,
+            oldest: Math.min(...inRange),
+            newest: Math.max(...inRange),
+            fresh: times.filter((ts) => ts > wrote).length,
+          });
+        }
+        const text = formatSavedChats(
+          [...saved.values()]
+            .sort((a, b) => b.newest - a.newest)
+            .map(({ chat_id, ...chat }) => ({
+              ...chat,
+              chatId: chat_id,
+              name: chatName(chat_id, byChat.get(chat_id)?.all ?? [], access),
+            })),
+          limit,
+          days,
+          ranged,
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "search_messages": {
+        const access = loadAccess();
+        const store = needHistory(access);
+        const words = searchWords(args.query);
+        const kind = typeFilter(args.type);
+        const range = readRange(args);
+        const want = String(args.chat ?? "")
+          .trim()
+          .toLowerCase();
+        const from = String(args.from ?? "").trim();
+        if (
+          !words.length &&
+          !want &&
+          !from &&
+          !Object.keys(kind).length &&
+          range.since === undefined &&
+          !args.until
+        )
+          throw new Error(
+            "say what to look for: query, chat, from, type, since or until (or more than one of them)",
+          );
+        const byChat = getRecentByChat();
+        const filter: HistoryFilter = {
+          exceptChats: hiddenChats(access),
+          words,
+          ...kind,
+          ...range,
+        };
+        if (want) {
+          const chat = chatNamed(want, byChat, access);
+          if (typeof chat === "string")
+            return { content: [{ type: "text", text: chat }] };
+          filter.chats = [chat.chatId];
+        }
+        if (from) {
+          const senders = sendersNamed(from, store, access);
+          if (!senders)
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Nobody called "${oneLine(from)}" has written a saved message.`,
+                },
+              ],
+            };
+          Object.assign(filter, senders);
+        }
+        const { messages, total, older } = store.page(
+          filter,
+          howMany(args.limit, SEARCH_DEFAULT),
+        );
+        if (!messages.length) {
+          const text = `No saved message matches. ${savedSummary(store.summary(hiddenChats(access)))}`;
+          return { content: [{ type: "text", text }] };
+        }
+        // The chat with the newest match first; inside a chat, oldest first.
+        const chatIds = new Set(messages.map((m) => m.chat_id).reverse());
+        const blocks = [...chatIds].map((chatId) => {
+          const name = chatName(chatId, byChat.get(chatId)?.all ?? [], access);
+          const lines = messages
+            .filter((m) => m.chat_id === chatId)
+            .map(savedLine);
+          return [
+            chatHeader(chatId, name, access),
+            ...chatLines(chatId, lines, access),
+          ].join("\n");
+        });
+        const text = [
+          `${total} message(s) found${older ? `, the newest ${messages.length} shown` : ""}\n(← received, → sent from the user's account)`,
+          ...blocks,
+          ...(older
+            ? [
+                `(${older} older: the same call with before="${new Date(messages[0]!.ts).toISOString()}")`,
+              ]
+            : []),
+        ].join("\n\n");
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "fetch_older_messages": {
+        const access = loadAccess();
+        const store = needHistory(access);
+        const want = String(args.chat ?? "")
+          .trim()
+          .toLowerCase();
+        if (!want) throw new Error("name the chat in `chat`");
+        const kept = Date.now() - HISTORY_DAYS * DAY_MS;
+        const since = Math.max(sinceTime(args.since) ?? -Infinity, kept);
+        const chat = chatNamed(want, getRecentByChat(), access);
+        if (typeof chat === "string")
+          return { content: [{ type: "text", text: chat }] };
+        const { chatId, name } = chat;
+        const at = (ts: number) => localTime(new Date(ts).toISOString());
+        const oldest = store.oldest(chatId);
+        if (!oldest || !readAllCovers(chatId, access))
+          throw new Error(
+            `nothing of ${name} is saved, and the phone can only be asked for what came before a saved message. It works once a message has been sent or received there. Linking WhatsApp again brings old messages of every chat.`,
+          );
+        if (oldest.ts <= since)
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Nothing to fetch: ${name} is already saved back to ${at(oldest.ts)}.`,
+              },
+            ],
+          };
+        // A time to go back to is enough to know when to stop; without one a
+        // chat of many years must not come in by one call.
+        const count = howMany(
+          args.count,
+          args.since ? MAX_OLDER : OLDER_DEFAULT,
+          MAX_OLDER,
+        );
+        let asked = oldest.ts; // how far back the phone has been read
+        const { saved, why } = await olderMessages.fetch(
+          {
+            chat: oldest.wire_chat ?? chatId,
+            id: oldest.id,
+            fromMe: oldest.direction === "out",
+            ts: oldest.ts,
+          },
+          (so_far) => {
+            asked = so_far.oldest.ts;
+            // Read-all can be turned off at any time.
+            return so_far.saved >= count || asked <= since || !savedHistory();
+          },
+        );
+        const reach = needHistory(loadAccess()).oldest(chatId) ?? oldest;
+        const ending =
+          asked <= kept
+            ? `Nothing older is kept here: WHATSAPP_HISTORY_DAYS=${HISTORY_DAYS}.`
+            : OLDER_ENDINGS[why];
+        const text = `Saved ${saved} older message(s) of ${name}; it is now saved back to ${at(reach.ts)}. ${ending}`;
         return { content: [{ type: "text", text }] };
       }
 
@@ -5064,7 +6041,11 @@ const handleToolCall = async (
         };
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    let msg = err instanceof Error ? err.message : String(err);
+    if (err instanceof SQLiteError) {
+      historyFailed(err);
+      msg = noHistory(loadAccess());
+    }
     return {
       content: [{ type: "text", text: `${req.params.name} failed: ${msg}` }],
       isError: true,
@@ -5172,6 +6153,7 @@ function shutdown(): void {
     // one retry tick. A crash rather than a clean exit leaves the lock file
     // behind, which acquireSingletonLock's PID + start-time staleness check
     // already reclaims.
+    closeHistory(); // the successor opens the same file
     releaseSingletonLock();
     logDiag(`${LOG_PREFIX}: grace window elapsed; lock released, exiting\n`);
     process.exit(0);
@@ -5539,26 +6521,29 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
   markReplied(chatId);
   const groupName = isGroup ? await resolveGroupName(chatId) : undefined;
 
-  persistMessage({
-    id: msg.key.id ?? `hand-${Date.now()}`,
-    chat_id: chatId,
-    user: ownerDisplayName(),
-    user_id: ownJid || "self",
-    // The owner is trusted, so this is envelope integrity rather than a gate:
-    // their line is rendered by catch_up through the same <channel …> envelope
-    // every inbound line is, and a "</channel" they typed by hand (quoting
-    // this repo's own code, say) would truncate it exactly the same way.
-    // Lines written before this change are not migrated - a stale one still
-    // renders as it did, which is the pre-existing behaviour and self-healing
-    // as the log ages out.
-    text: neutralizeChannelTag(text),
-    ts: new Date(tsSec > 0 ? tsSec * 1000 : Date.now()).toISOString(),
-    replied: true,
-    direction: "out",
-    by: "owner",
-    ...(media ? { attachment_kind: media.kind } : {}),
-    ...(groupName && groupName !== chatId ? { group_name: groupName } : {}),
-  });
+  persistMessage(
+    {
+      id: msg.key.id ?? `hand-${Date.now()}`,
+      chat_id: chatId,
+      user: ownerDisplayName(),
+      user_id: ownJid || "self",
+      // The owner is trusted, so this is envelope integrity rather than a gate:
+      // their line is rendered by catch_up through the same <channel …> envelope
+      // every inbound line is, and a "</channel" they typed by hand (quoting
+      // this repo's own code, say) would truncate it exactly the same way.
+      // Lines written before this change are not migrated - a stale one still
+      // renders as it did, which is the pre-existing behaviour and self-healing
+      // as the log ages out.
+      text: neutralizeChannelTag(text),
+      ts: new Date(tsSec > 0 ? tsSec * 1000 : Date.now()).toISOString(),
+      replied: true,
+      direction: "out",
+      by: "owner",
+      ...(media ? { attachment_kind: media.kind } : {}),
+      ...(groupName && groupName !== chatId ? { group_name: groupName } : {}),
+    },
+    [msg],
+  );
 }
 
 // ─── Poll votes ─────────────────────────────────────────────────────────
@@ -5577,13 +6562,21 @@ function readableLine(msg: WAMessage): MessageLogEntry | undefined {
       ? (msg.key.participant ?? msg.participant ?? chatId)
       : chatId,
   );
-  const groupName = groupNameCache[chatId] ?? groupsMeta[chatId]?.name;
+  const groupName =
+    groupNameCache[chatId] ??
+    groupsMeta[chatId]?.name ??
+    savedNames.get(chatId);
   return {
     id: msg.key.id ?? "",
     chat_id: chatId,
     user: fromMe
       ? ownerDisplayName()
-      : displaySenderName(msg.pushName, senderJid),
+      : displaySenderName(
+          // A synced message seldom carries the name, and the contact list
+          // forgets a stranger long before the saved history does.
+          msg.pushName ?? contactsMap[contactKey(senderJid)]?.notify,
+          senderJid,
+        ),
     user_id: fromMe ? ownJid || "self" : senderJid,
     text: neutralizeChannelTag(text),
     ts: new Date(toEpochMs(msg.messageTimestamp) ?? Date.now()).toISOString(),
@@ -5612,27 +6605,31 @@ async function keepForReading(msg: WAMessage): Promise<void> {
   }
   // Replayed after a reconnect, or already in with the history sync. Checked
   // after the await above, so two copies cannot both get past it.
-  if (!loggedIds().has(line.id)) persistMessage(line);
+  if (!loggedIds().has(line.id)) persistMessage(line, [msg]);
+  // The log goes by the id alone, and the sender's app chooses that. The saved
+  // history knows a repeat from somebody else's message under the same id.
+  else saveToHistory(line, [msg], loadAccess());
 }
 
-/** WhatsApp sends a newly linked device the phone's recent history, once.
- *  With read-all on, the part that falls inside the log's own retention is
- *  kept as lines to read. Nothing here notifies, replies, downloads or counts
- *  as waiting, in an allowlisted chat either: it all happened before. */
-async function importHistory(history: {
-  messages: WAMessage[];
-  contacts: { id: string; notify?: string }[];
-}): Promise<void> {
+/** WhatsApp sends a newly linked device the phone's old messages, in chunks and
+ *  only then; what fetch_older_messages asks for arrives the same way. With
+ *  read-all on all of it is saved, and what falls inside the log's own
+ *  retention goes into the log too. Nothing here notifies, replies, downloads
+ *  or counts as waiting, in an allowlisted chat either: it all happened
+ *  before. Returns how many messages the saved history did not have yet. */
+async function importHistory(
+  history: BaileysEventMap["messaging-history.set"],
+): Promise<number> {
   const access = loadAccess();
-  if (!readAllOn(access)) return;
-  const oldest = Date.now() - LOG_TTL_MS;
-  const recent = history.messages.filter((msg) => {
+  if (!readAllOn(access)) return 0;
+  const readable = history.messages.filter((msg) => {
     const chatId = msg.key?.remoteJid;
     return (
       !!chatId &&
       !!msg.key.id &&
       !!msg.message &&
-      (toEpochMs(msg.messageTimestamp) ?? 0) > oldest &&
+      // Without its time a message has no place in the chat.
+      (toEpochMs(msg.messageTimestamp) ?? 0) > 0 &&
       readAllCovers(chatId, access) &&
       !wasSentByServer(msg.key.id)
     );
@@ -5641,7 +6638,7 @@ async function importHistory(history: {
   // Baileys has stored the sync's own @lid -> phone pairs by now. Without them
   // one person's messages would sit under two chats and lose their name.
   const unknown = new Set<string>();
-  for (const msg of recent)
+  for (const msg of readable)
     for (const jid of [
       msg.key.remoteJid,
       msg.key.participant ?? msg.participant,
@@ -5667,34 +6664,142 @@ async function importHistory(history: {
     if (notify && mergeContact(contactsMap, contactKey(id), { notify }))
       named = true;
   if (named) saveContactsMap();
+  // A group's subject comes here too, and nowhere else once the user left it.
+  writeHistory(
+    (store) =>
+      nameSavedChats(
+        store,
+        history.contacts
+          .filter(({ id }) => id.endsWith("@g.us") && readAllCovers(id, access))
+          .map(({ id, name }) => [id, name]),
+      ),
+    access,
+  );
 
   // Chunks overlap each other and the live messages. Read right before the
   // write, with no await between, so two chunks cannot both miss a line.
   const onRecord = loggedIds();
+  const recent = Date.now() - LOG_TTL_MS;
   const lines = new Map<string, MessageLogEntry>();
-  for (const msg of recent) {
+  const rows: SavedMessage[] = [];
+  for (const msg of readable) {
     const id = msg.key.id!;
-    if (onRecord.has(id) || lines.has(id)) continue;
     // One at a time: this comes only once, so a message nobody can parse must
     // not take the others with it.
     try {
       const line = readableLine(msg);
-      if (line) lines.set(id, line);
+      if (!line) continue;
+      if (Date.parse(line.ts) > recent && !onRecord.has(id) && !lines.has(id))
+        lines.set(id, line);
+      rows.push(...savedRows(line, [msg]));
     } catch (err) {
       logDiag(`${LOG_PREFIX}: history sync: skipped a message: ${err}\n`);
     }
   }
+  // The phone sends the newest first. WhatsApp stamps whole seconds, so only
+  // turning them round puts the messages of one second in order again.
+  rows.reverse().sort((a, b) => a.ts - b.ts);
   if (lines.size) {
-    const inOrder = [...lines.values()].sort(byTs);
+    const inOrder = [...lines.values()].reverse().sort(byTs);
     appendFileSync(
       MESSAGE_LOG,
       inOrder.map((line) => logLine(line, access)).join(""),
     );
     for (const id of lines.keys()) onRecord.add(id); // now they really are
   }
+  let saved = 0;
+  writeHistory((store) => {
+    // An old message must not bring back the name its chat had then.
+    nameSavedChats(
+      store,
+      rows.map(nameInRow).filter(([chatId]) => !savedNames.has(chatId)),
+    );
+    saved = store.add(rows, true);
+  }, access);
   logDiag(
-    `${LOG_PREFIX}: history sync: kept ${lines.size} of ${history.messages.length} message(s)\n`,
+    `${LOG_PREFIX}: history sync: ${history.messages.length} message(s), saved ${saved} new, logged ${lines.size}\n`,
   );
+  return saved;
+}
+
+// ─── Older messages, asked for one chat at a time ───────────────────────
+
+const HistorySyncType = proto.HistorySync.HistorySyncType;
+
+// All of fetch_older_messages has to fit in the 60 seconds after which the
+// reference MCP client stops waiting (see wait_for_messages).
+let olderAskedOf = ""; // the chat of the request that is open: one at a time
+const olderMessages = new OlderMessages({
+  async ask(count, { chat, id, fromMe, ts }) {
+    if (!sock || sock instanceof CloudApiSocket)
+      throw new Error("WhatsApp not connected");
+    olderAskedOf = chat;
+    return sock.fetchMessageHistory(count, { remoteJid: chat, id, fromMe }, ts);
+  },
+  answerMs: PHONE_WAIT_MS,
+  totalMs: Math.max(45_000, PHONE_WAIT_MS),
+});
+
+const MORE_TO_FETCH = "There is more: call it again to go further back.";
+const OLDER_ENDINGS: Record<OlderResult["why"], string> = {
+  enough: MORE_TO_FETCH,
+  time: MORE_TO_FETCH,
+  start: "That is the beginning of the chat, or all the phone still has.",
+  silent:
+    "The phone did not answer. It has to be on and online with WhatsApp installed; try again in a while. If it is online and this goes on, it may have nothing older of this chat.",
+};
+
+/** Hands the phone's answer to whoever asked, once its messages are saved. */
+function olderMessagesArrived(
+  history: BaileysEventMap["messaging-history.set"],
+  saved: number,
+): void {
+  // Baileys can put other history that comes in at the same moment into this
+  // event, so only the chat that was asked for counts. It can come under its
+  // other id, unknown here so far: a single chat is taken for the answer.
+  const keyOf = chatKeyer();
+  const only = <T>(
+    all: T[],
+    chatOf: (one: T) => (string | null | undefined)[],
+  ) => {
+    const keys = all.map((one) => chatOf(one).map((jid) => keyOf(jid ?? "")));
+    const asked = all.filter((_, i) => keys[i]!.includes(keyOf(olderAskedOf)));
+    const chats = new Set(keys.map(([key]) => key));
+    return asked.length || chats.size > 1 ? asked : all;
+  };
+  const chatIds = (c: (typeof history.chats)[number]) => [
+    c.id,
+    c.pnJid,
+    c.lidJid,
+  ];
+  // Over every message, not only the readable ones: the next page is asked for
+  // from here, and must not start at the same place again.
+  let oldest: Anchor | undefined;
+  for (const { key, messageTimestamp } of only(history.messages, (msg) => [
+    msg.key?.remoteJid,
+  ])) {
+    const ts = toEpochMs(messageTimestamp) ?? 0;
+    if (!key?.remoteJid || !key.id || !(ts > 0)) continue;
+    if (!oldest || ts <= oldest.ts)
+      oldest = { chat: key.remoteJid, id: key.id, fromMe: !!key.fromMe, ts };
+  }
+  const chats = [
+    ...history.chats.flatMap(chatIds),
+    ...history.contacts.flatMap((c) => [c.id, c.lid, c.phoneNumber]),
+    ...history.messages.map(({ key }) => key?.remoteJid),
+  ].filter((jid): jid is string => !!jid);
+  olderMessages.answered({
+    session: history.peerDataRequestSessionId ?? undefined,
+    chats: [...new Set(chats)],
+    oldest,
+    saved,
+    end: only(history.chats, chatIds).some(
+      (chat) =>
+        chat.endOfHistoryTransferType ===
+        proto.Conversation.EndOfHistoryTransferType
+          .COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY,
+    ),
+  });
 }
 
 // Who may have a vote delivered: exactly the chats a message would be
@@ -6092,34 +7197,37 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       const kept = text || (dropMedia ? `(${dropMedia.kind})` : "");
       if (kept) {
         const groupName = await resolveGroupName(remoteJid);
-        persistMessage({
-          id: messageId,
-          chat_id: remoteJid,
-          user: displaySenderName(msg.pushName, senderJid),
-          user_id: senderJid,
-          text: neutralizeChannelTag(kept),
-          ts: new Date(timestamp * 1000).toISOString(),
-          replied: true,
-          direction: "in",
-          routed: false,
-          // The kind, so this line renders [photo] like every other one. This
-          // path returns before the EAGER download, so nothing is written to
-          // inbox/ - but storeMessage(msg) already ran above the gate, so
-          // download_attachment can fetch it WHILE THE ID IS STILL IN
-          // messageProtoStore (an in-memory FIFO capped at MAX_STORE, emptied
-          // by a restart - the log line outlives it by days). Two earlier
-          // versions of this comment were wrong in opposite directions: one
-          // said the file "never will be" fetchable, this one said it simply
-          // "works". Without the kind recorded, mediaPlaceholder has nothing
-          // to key on and a
-          // caption-less photo here showed the raw "(image)" marker while the
-          // identical photo on the routed path showed [photo]. Same room, two
-          // renderings, which is the inconsistency R5 exists to remove.
-          ...(dropMedia ? { attachment_kind: dropMedia.kind } : {}),
-          ...(groupName && groupName !== remoteJid
-            ? { group_name: groupName }
-            : {}),
-        });
+        persistMessage(
+          {
+            id: messageId,
+            chat_id: remoteJid,
+            user: displaySenderName(msg.pushName, senderJid),
+            user_id: senderJid,
+            text: neutralizeChannelTag(kept),
+            ts: new Date(timestamp * 1000).toISOString(),
+            replied: true,
+            direction: "in",
+            routed: false,
+            // The kind, so this line renders [photo] like every other one. This
+            // path returns before the EAGER download, so nothing is written to
+            // inbox/ - but storeMessage(msg) already ran above the gate, so
+            // download_attachment can fetch it WHILE THE ID IS STILL IN
+            // messageProtoStore (an in-memory FIFO capped at MAX_STORE, emptied
+            // by a restart - the log line outlives it by days). Two earlier
+            // versions of this comment were wrong in opposite directions: one
+            // said the file "never will be" fetchable, this one said it simply
+            // "works". Without the kind recorded, mediaPlaceholder has nothing
+            // to key on and a
+            // caption-less photo here showed the raw "(image)" marker while the
+            // identical photo on the routed path showed [photo]. Same room, two
+            // renderings, which is the inconsistency R5 exists to remove.
+            ...(dropMedia ? { attachment_kind: dropMedia.kind } : {}),
+            ...(groupName && groupName !== remoteJid
+              ? { group_name: groupName }
+              : {}),
+          },
+          [msg],
+        );
       }
     }
     return;
@@ -6335,19 +7443,24 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   const groupName = isGroup ? await resolveGroupName(remoteJid) : undefined;
 
   // Persist message to disk for crash recovery
-  persistMessage({
-    id: messageId,
-    chat_id: remoteJid,
-    user: senderName,
-    user_id: senderJid,
-    text: contentText,
-    ts: new Date(timestamp * 1000).toISOString(),
-    replied: false,
-    direction: "in",
-    ...(imagePath ? { image_path: imagePath } : {}),
-    ...(attachment ? { attachment_kind: attachment.kind } : {}),
-    ...(groupName && groupName !== remoteJid ? { group_name: groupName } : {}),
-  });
+  persistMessage(
+    {
+      id: messageId,
+      chat_id: remoteJid,
+      user: senderName,
+      user_id: senderJid,
+      text: contentText,
+      ts: new Date(timestamp * 1000).toISOString(),
+      replied: false,
+      direction: "in",
+      ...(imagePath ? { image_path: imagePath } : {}),
+      ...(attachment ? { attachment_kind: attachment.kind } : {}),
+      ...(groupName && groupName !== remoteJid
+        ? { group_name: groupName }
+        : {}),
+    },
+    [msg],
+  );
 
   // A backlog line is logged (above) and shows in catch_up/unreplied; it is
   // never pushed live - the session reads it when it asks.
@@ -6528,6 +7641,14 @@ let lastPairingCode = "";
 // shared pairing state.
 let pairingGeneration = 0;
 
+/** For whoever is about to link: afterwards it takes linking once more. */
+function oldChatsNote(): string[] {
+  if (readAllOn(loadAccess())) return [];
+  return [
+    "Old chats only come while linking, and are only kept with read-all on. If the user wants them here, do this before the code is entered: /whatsapp-channel:access read-all on",
+  ];
+}
+
 // Registers `lastPairingCode` (or a fresh one) on `targetSock` and tells the
 // user. Reusing the existing code keeps whatever we already showed them valid
 // across reconnects, so they don't have to retype on every 428.
@@ -6560,11 +7681,13 @@ async function requestAndAnnouncePairingCode(
   const isNewCode = code !== lastPairingCode;
   lastPairingCode = code;
 
-  const pairingMsg =
-    `Pairing code: ${code}\n` +
-    `Open WhatsApp > Linked Devices > Link a Device\n` +
-    `Tap "Link with phone number instead"\n` +
-    `Enter the code above`;
+  const pairingMsg = [
+    `Pairing code: ${code}`,
+    `Open WhatsApp > Linked Devices > Link a Device`,
+    `Tap "Link with phone number instead"`,
+    `Enter the code above`,
+    ...oldChatsNote(),
+  ].join("\n");
   logDiag(`${LOG_PREFIX}: ${pairingMsg}\n`);
 
   // Re-registering an unchanged code is routine during pairing — only surface
@@ -6735,6 +7858,7 @@ async function connectWhatsApp(): Promise<void> {
     return;
   }
   const myGeneration = ++pairingGeneration;
+  const fullHistory = keepsHistory(loadAccess());
 
   const baileysSock = makeWASocket({
     auth: state,
@@ -6748,7 +7872,11 @@ async function connectWhatsApp(): Promise<void> {
     // resolveGroupName) hangs with it.
     defaultQueryTimeoutMs: 60_000,
     generateHighQualityLinkPreview: false,
-    syncFullHistory: false,
+    // With read-all on, all the phone has. It sends this only while linking,
+    // and Baileys drops the FULL part of it unless told to take it.
+    syncFullHistory: fullHistory,
+    shouldSyncHistoryMessage: ({ syncType }) =>
+      syncType !== HistorySyncType.FULL || keepsHistory(loadAccess()),
     markOnlineOnConnect: false,
   });
 
@@ -6796,9 +7924,14 @@ async function connectWhatsApp(): Promise<void> {
     if (changed) saveContactsMap();
   });
   baileysSock.ev.on("messaging-history.set", (history) => {
-    importHistory(history).catch((err) => {
-      logDiag(`${LOG_PREFIX}: history sync failed: ${err}\n`);
-    });
+    importHistory(history)
+      .then((saved) => {
+        if (history.syncType === HistorySyncType.ON_DEMAND)
+          olderMessagesArrived(history, saved);
+      })
+      .catch((err) => {
+        logDiag(`${LOG_PREFIX}: history sync failed: ${err}\n`);
+      });
   });
   baileysSock.ev.on("contacts.update", (updates) => {
     reloadContactsMap();
@@ -6850,6 +7983,26 @@ async function connectWhatsApp(): Promise<void> {
     if (groupsChanged) saveGroupsMeta();
     if (dmsChanged) saveDmActivity();
   });
+
+  // How much history the phone is asked for is fixed once the socket is open,
+  // but the user may only decide about read-all with the pairing code on
+  // screen (session-start.sh has Claude ask then). Closing this socket lets
+  // the reconnect below make one that asks for the right amount; the code
+  // they see is registered again on it. Never once the device is linked.
+  if (needsPairing) {
+    const watch = setInterval(() => {
+      const { registered, account } = state.creds;
+      if (myGeneration !== pairingGeneration || registered || account)
+        return clearInterval(watch);
+      if (keepsHistory(loadAccess()) === fullHistory) return;
+      clearInterval(watch);
+      logDiag(
+        `${LOG_PREFIX}: read-all changed before linking; connecting again\n`,
+      );
+      baileysSock.end(undefined);
+    }, 1000);
+    watch.unref();
+  }
 
   // ─── Pairing code: request independently of QR event ─────────────────
   // Bun's WebSocket shim may not fire the 'upgrade'/'unexpected-response'
@@ -6972,6 +8125,8 @@ async function connectWhatsApp(): Promise<void> {
           ? [
               `Read-all is on: ask about any chat or group of this account ("what's new on WhatsApp?", "what did <name> say?"), or ask to write to one.`,
               `Only allowlisted chats can start something here by themselves.`,
+              historyStatus(loadAccess()),
+              `Right after linking, the phone sends its old chats bit by bit; the status tool says how much is here.`,
             ]
           : [
               `To ask Claude about ALL your chats and groups, not only the ones you allow:`,
