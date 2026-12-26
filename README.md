@@ -12,6 +12,8 @@ Both providers feed the same MCP channel and access gate.
 [![Claude Code Plugin](https://img.shields.io/badge/Claude%20Code-Plugin-blue)](https://code.claude.com/docs/en/plugins)
 [![MCP Server](https://img.shields.io/badge/MCP-Server-green)](https://modelcontextprotocol.io)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-rich627-whatsapp-claude-plugin-43991916/badge.svg)](https://www.tensorblock.co/mcp/servers/github-rich627-whatsapp-claude-plugin-43991916)
+
 
 > **Community project.** This plugin is not made or endorsed by Anthropic or Meta.
 > Its Baileys provider uses an unofficial linked-device protocol, which may
