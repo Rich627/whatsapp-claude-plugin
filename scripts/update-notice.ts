@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.34.2",
+      notes: [
+        "Linked device: a 👍 or 👎 on a permission request in a private chat is no longer ignored.",
+      ],
+    },
+    {
       version: "0.34.1",
       notes: [
         "Reactions on older replies are skipped when the exact message text is unknown.",

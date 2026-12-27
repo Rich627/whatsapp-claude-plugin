@@ -389,6 +389,15 @@ test("real Cloud MCP server preserves access, permission identity and singleton 
         (entry) => entry.method === "notifications/claude/channel/permission",
       ),
     ).toBe(false);
+    // Claude must not answer its own request.
+    const own = await tool("react", {
+      chat_id: personal,
+      message_id: "sent-3",
+      emoji: "👍",
+    });
+    expect(own.isError).toBe(true);
+    expect(text(own)).toContain("open permission request");
+    expect(graphSends()).toHaveLength(3);
     await deliver("886900000001", "owner-reaction", "👍", "sent-3");
     await until(() =>
       notifications.some(

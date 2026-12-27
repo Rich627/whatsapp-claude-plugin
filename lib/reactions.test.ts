@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { cleanMessage, type WAMessage } from "@whiskeysockets/baileys";
 import {
   reactedOwnMessage,
   reactionEmoji,
   reactionsEnabled,
   reactionText,
+  reactorOf,
   recordEdit,
   RepliesInFlight,
 } from "./reactions";
@@ -16,6 +18,37 @@ describe("reactionsEnabled", () => {
     expect(reactionsEnabled("true")).toBe(false);
     expect(reactionsEnabled("1")).toBe(true);
     expect(reactionsEnabled(" 1 ")).toBe(true);
+  });
+});
+
+describe("reactorOf", () => {
+  // The key as Baileys hands it over, not as we imagine it.
+  const cleaned = (key: WAMessage["key"]) => {
+    const message = { key } as WAMessage;
+    cleanMessage(message, "886900000009@s.whatsapp.net", "");
+    return message.key;
+  };
+
+  test("in a private chat it is the chat itself", () => {
+    const key = cleaned({ remoteJid: "886900000001@s.whatsapp.net", id: "R" });
+    // Outside a group Baileys leaves the participant empty, not absent.
+    expect(key.participant).toBe("");
+    expect(reactorOf(key)).toBe("886900000001@s.whatsapp.net");
+    expect(reactorOf({ remoteJid: "1@lid" })).toBe("1@lid");
+  });
+
+  test("in a group it is the participant, never the group", () => {
+    const key = cleaned({
+      remoteJid: "120363000000000001@g.us",
+      participant: "886900000001:3@s.whatsapp.net",
+      id: "R",
+    });
+    expect(reactorOf(key)).toBe("886900000001@s.whatsapp.net");
+  });
+
+  test("is empty when nothing says who", () => {
+    expect(reactorOf(undefined)).toBe("");
+    expect(reactorOf({})).toBe("");
   });
 });
 

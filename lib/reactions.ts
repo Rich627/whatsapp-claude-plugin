@@ -3,6 +3,7 @@
 // at, and the text the agent receives are decided here, where that is
 // testable on its own; server.ts does the access gate and the delivery.
 
+import type { WAMessageKey } from "@whiskeysockets/baileys";
 import { safeName } from "./sanitize";
 
 // Off unless WHATSAPP_REACTIONS=1. Every forwarded reaction is a turn for the
@@ -10,6 +11,13 @@ import { safeName } from "./sanitize";
 // update should flip for them.
 export function reactionsEnabled(raw: string | undefined): boolean {
   return raw?.trim() === "1";
+}
+
+/** Who put a reaction on a message, from the reaction's own key; "" when it
+ *  does not say. ||, not ??: outside a group Baileys leaves the participant
+ *  as "", and the chat is the person. */
+export function reactorOf(key: WAMessageKey | null | undefined): string {
+  return key?.participant || key?.remoteJid || "";
 }
 
 const MAX_EMOJI_LENGTH = 32;
