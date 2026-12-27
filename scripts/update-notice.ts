@@ -59,7 +59,7 @@ if (!isStaticMode()) {
     {
       version: "0.34.2",
       notes: [
-        "Permission requests: a 👍 or 👎 in any skin tone now counts as an answer.",
+        "Linked device: a 👍 or 👎 on a permission request in a private chat is no longer ignored.",
       ],
     },
     {

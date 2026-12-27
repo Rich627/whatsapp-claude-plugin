@@ -104,6 +104,7 @@ import {
   reactionEmoji,
   reactionsEnabled,
   reactionText,
+  reactorOf,
   recordEdit,
   RepliesInFlight,
   type Part,
@@ -4236,6 +4237,12 @@ const handleToolCall = async (
 
       case "react": {
         assertAllowedChat(args.chat_id as string);
+        // Baileys reports our own reactions like incoming ones, so this 👍
+        // could pass for the owner's in handlePermissionReactions.
+        if (permissionMessageMap.has(args.message_id as string))
+          throw new Error(
+            "this message is an open permission request: only its recipient can answer it",
+          );
         if (!sock) throw new Error("WhatsApp not connected");
         const key = lookupKey(
           args.chat_id as string,
@@ -6088,8 +6095,7 @@ async function handlePermissionReactions(
     const emoji = reaction.text;
     const behavior = permissionAnswer(emoji);
     if (!behavior) continue;
-    const reactorJid =
-      reaction.key?.participant ?? reaction.key?.remoteJid ?? "";
+    const reactorJid = reactorOf(reaction.key);
     // Same normalizing comparison claimPermission uses, for the same
     // reason: the owner reaches us as @lid or as a phone jid depending on
     // the path. A mismatch is dropped WITHOUT deleting the entry, so the
