@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { cleanMessage, type WAMessage } from "@whiskeysockets/baileys";
 import {
+  permissionAnswer,
   reactedOwnMessage,
   reactionEmoji,
   reactionsEnabled,
@@ -18,6 +19,25 @@ describe("reactionsEnabled", () => {
     expect(reactionsEnabled("true")).toBe(false);
     expect(reactionsEnabled("1")).toBe(true);
     expect(reactionsEnabled(" 1 ")).toBe(true);
+  });
+});
+
+describe("permissionAnswer", () => {
+  test("reads a yes or a no in every skin tone", () => {
+    for (const tone of ["", "🏻", "🏼", "🏽", "🏾", "🏿"]) {
+      expect(permissionAnswer("👍" + tone)).toBe("allow");
+      expect(permissionAnswer("👌" + tone)).toBe("allow");
+      expect(permissionAnswer("👎" + tone)).toBe("deny");
+      expect(permissionAnswer("✋" + tone)).toBe("deny");
+    }
+    for (const yes of ["✅", "🆗"]) expect(permissionAnswer(yes)).toBe("allow");
+    for (const no of ["❌", "🚫"]) expect(permissionAnswer(no)).toBe("deny");
+  });
+
+  test("nothing else is an answer", () => {
+    // null and "" are a reaction being taken back.
+    for (const text of [null, undefined, "", "🏽", "❤️", "👋🏽", "👍👎", "yes"])
+      expect(permissionAnswer(text)).toBeUndefined();
   });
 });
 

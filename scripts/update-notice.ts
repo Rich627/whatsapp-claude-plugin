@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.34.3",
+      notes: [
+        "Permission requests: a 👍 or 👎 in any skin tone now counts as an answer.",
+      ],
+    },
+    {
       version: "0.34.2",
       notes: [
         "Linked device: a 👍 or 👎 on a permission request in a private chat is no longer ignored.",

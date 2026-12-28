@@ -13,6 +13,18 @@ export function reactionsEnabled(raw: string | undefined): boolean {
   return raw?.trim() === "1";
 }
 
+/** What an emoji on a permission request answers; undefined for no answer.
+ *  👍🏽 is 👍 plus a skin-tone character, so tones are dropped before comparing.
+ *  A reaction taken back has no text. */
+export function permissionAnswer(
+  raw: string | null | undefined,
+): "allow" | "deny" | undefined {
+  const emoji = (raw ?? "").replace(/\p{Emoji_Modifier}/gu, "");
+  if (["👍", "✅", "👌", "🆗"].includes(emoji)) return "allow";
+  if (["👎", "❌", "🚫", "✋"].includes(emoji)) return "deny";
+  return undefined;
+}
+
 /** Who put a reaction on a message, from the reaction's own key; "" when it
  *  does not say. ||, not ??: outside a group Baileys leaves the participant
  *  as "", and the chat is the person. */
